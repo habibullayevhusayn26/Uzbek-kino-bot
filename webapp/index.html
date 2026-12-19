@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Kino bot</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="top">
+    <div class="search">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 3a7.5 7.5 0 0 1 5.96 12.06l4.24 4.24-1.4 1.4-4.24-4.24A7.5 7.5 0 1 1 10.5 3Zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z"/></svg>
+      <input id="search" type="search" placeholder="Kino nomi yoki kodi" autocomplete="off" enterkeyhint="search">
+      <button id="random" class="icon-btn" title="Tasodifiy kino" aria-label="Tasodifiy kino">🎲</button>
+    </div>
+    <nav class="tabs" id="tabs">
+      <button data-tab="new" class="active">Yangi</button>
+      <button data-tab="rating">Reyting</button>
+      <button data-tab="year">Yil</button>
+      <button data-tab="fav">⭐ Sevimlilar</button>
+    </nav>
+    <div class="chips" id="genres"></div>
+  </header>
+
+  <main>
+    <p class="count" id="count"></p>
+    <section class="grid" id="grid"></section>
+    <div class="status" id="status"></div>
+    <div id="sentinel"></div>
+  </main>
+
+  <div class="sheet-backdrop" id="backdrop" hidden></div>
+  <article class="sheet" id="sheet" hidden>
+    <div class="sheet-handle"></div>
+    <div id="detail"></div>
+  </article>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="vendor/hls.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

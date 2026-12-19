@@ -1,0 +1,401 @@
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { Readable } = require('stream');
+
+const WEBAPP_DIR = path.join(__dirname, 'webapp');
+// Brauzerga beriladigan tashqi kutubxonalar (node_modules dan)
+const VENDOR_FILES = {
+  '/vendor/hls.min.js': path.join(__dirname, 'node_modules', 'hls.js', 'dist', 'hls.min.js')
+};
+const UA = 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36';
+const BAD_HOSTS = new Set(['counter.yadro.ru']);
+
+// Kinoning barcha mumkin bo'lgan video havolalari (faqat to'liq http(s) manzillar)
+function candidateUrls(movie) {
+  const list = [movie.streamUrl, movie.videoUrl, movie.cdnUrl, ...(Array.isArray(movie.altUrls) ? movie.altUrls : [])];
+  const seen = new Set();
+  return list.filter((url) => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url) || seen.has(url)) return false;
+    seen.add(url);
+    try {
+      return !BAD_HOSTS.has(new URL(url).host);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function refererFor(movie) {
+  if (!movie.needsReferer || !movie.sourceUrl) return '';
+  try {
+    return new URL(movie.sourceUrl).origin + '/';
+  } catch {
+    return '';
+  }
+}
+
+function isHls(url, contentType) {
+  return /mpegurl/i.test(contentType || '') || /\.m3u8(\?|$)/i.test(url);
+}
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8'
+};
+
+// Telegram Mini App initData imzosini tekshirish
+// https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
+function verifyInitData(initData, botToken, maxAgeSeconds = 24 * 60 * 60) {
+  if (!initData) return null;
+  const params = new URLSearchParams(initData);
+  const hash = params.get('hash');
+  if (!hash) return null;
+  params.delete('hash');
+
+  const dataCheckString = [...params.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n');
+
+  const secret = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const expected = crypto.createHmac('sha256', secret).update(dataCheckString).digest('hex');
+
+  const a = Buffer.from(expected, 'hex');
+  const b = Buffer.from(hash, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+
+  const authDate = Number(params.get('auth_date') || 0);
+  if (!authDate || Date.now() / 1000 - authDate > maxAgeSeconds) return null;
+
+  try {
+    const user = JSON.parse(params.get('user') || 'null');
+    return user && user.id ? user : null;
+  } catch {
+    return null;
+  }
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function serveStatic(req, res, pathname) {
+  if (VENDOR_FILES[pathname]) {
+    return fs.readFile(VENDOR_FILES[pathname], (error, data) => {
+      if (error) {
+        res.writeHead(404);
+        return res.end();
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400'
+      });
+      res.end(data);
+    });
+  }
+  const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  const filePath = path.resolve(WEBAPP_DIR, relative);
+  if (!filePath.startsWith(WEBAPP_DIR + path.sep)) {
+    res.writeHead(403);
+    return res.end('Forbidden');
+  }
+  fs.readFile(filePath, (error, data) => {
+    if (error) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Topilmadi');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300'
+    });
+    res.end(data);
+  });
+}
+
+function startServer({ movies, favorites, saveFavorites, findByCode, normalizeText, getGenres, sendMovieTo, telegram, botToken, port }) {
+  const toListItem = (movie) => ({
+    code: movie.code,
+    title: movie.title,
+    year: movie.year || null,
+    genre: movie.genre || '',
+    rating: movie.rating || null,
+    quality: movie.quality || '',
+    poster: movie.poster || movie.posterImage || movie.thumbnail || ''
+  });
+
+  const toDetail = (movie) => ({
+    ...toListItem(movie),
+    description: movie.description || '',
+    playable: candidateUrls(movie).length > 0
+  });
+
+  // ---------- video: ishlaydigan manbani topish ----------
+  const proxyKey = crypto.createHmac('sha256', 'kinobot-proxy').update(botToken).digest();
+  const sign = (value) => crypto.createHmac('sha256', proxyKey).update(value).digest('base64url').slice(0, 32);
+
+  function proxyUrl(url, referer = '') {
+    const params = new URLSearchParams({ u: url });
+    if (referer) params.set('r', referer);
+    params.set('s', sign(`${url}\n${referer}`));
+    return `/proxy?${params}`;
+  }
+
+  const resolveCache = new Map(); // code -> { expires, value | promise }
+  const RESOLVE_TTL = 30 * 60 * 1000;
+  const FAIL_TTL = 5 * 60 * 1000;
+
+  async function probe(url, referer) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch(url, {
+        headers: { Range: 'bytes=0-1', 'User-Agent': UA, ...(referer ? { Referer: referer } : {}) },
+        redirect: 'follow',
+        signal: controller.signal
+      });
+      const type = response.headers.get('content-type') || '';
+      response.body?.cancel().catch(() => {});
+      if (response.status !== 200 && response.status !== 206) return null;
+      const finalUrl = response.url || url;
+      if (isHls(finalUrl, type)) return { kind: 'hls', url: finalUrl };
+      if (/^(video\/|application\/octet-stream|binary\/)/i.test(type) || /\.(mp4|m4v|webm|mov|mkv)(\?|$)/i.test(finalUrl)) {
+        return { kind: 'file', url: finalUrl };
+      }
+      return null; // HTML sahifa, xato sahifasi va h.k.
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function resolveMovie(movie) {
+    const cached = resolveCache.get(movie.code);
+    if (cached && cached.expires > Date.now()) return cached.value;
+
+    const referer = refererFor(movie);
+    const value = (async () => {
+      for (const url of candidateUrls(movie)) {
+        const found = await probe(url, referer);
+        if (found) return { ...found, referer };
+      }
+      return null;
+    })();
+    resolveCache.set(movie.code, { expires: Date.now() + RESOLVE_TTL, value });
+    const result = await value;
+    if (!result) resolveCache.set(movie.code, { expires: Date.now() + FAIL_TTL, value: Promise.resolve(null) });
+    if (resolveCache.size > 3000) resolveCache.delete(resolveCache.keys().next().value);
+    return result;
+  }
+
+  // ---------- video proxy (imzolangan havolalar bilan, ochiq proxy emas) ----------
+  async function handleProxy(req, res, url) {
+    const target = url.searchParams.get('u') || '';
+    const referer = url.searchParams.get('r') || '';
+    const signature = url.searchParams.get('s') || '';
+    const expected = sign(`${target}\n${referer}`);
+    if (!target || signature.length !== expected.length
+      || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+      res.writeHead(403);
+      return res.end('Forbidden');
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => controller.abort());
+    const headers = { 'User-Agent': UA };
+    if (referer) headers.Referer = referer;
+    if (req.headers.range) headers.Range = req.headers.range;
+
+    let upstream;
+    try {
+      upstream = await fetch(target, { headers, redirect: 'follow', signal: controller.signal });
+    } catch {
+      if (!res.headersSent) res.writeHead(502);
+      return res.end();
+    }
+
+    const type = upstream.headers.get('content-type') || '';
+    const finalUrl = upstream.url || target;
+
+    // HLS pleylist: ichidagi barcha havolalarni ham proxy orqali o'tkazamiz
+    if (isHls(finalUrl, type) && upstream.ok) {
+      const text = await upstream.text();
+      const rewrite = (ref) => proxyUrl(new URL(ref, finalUrl).href, referer);
+      const body = text.split(/\r?\n/).map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith('#')) return line.replace(/URI="([^"]+)"/g, (_, ref) => `URI="${rewrite(ref)}"`);
+        return rewrite(trimmed);
+      }).join('\n');
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.apple.mpegurl',
+        'Cache-Control': 'no-cache'
+      });
+      return res.end(body);
+    }
+
+    const out = { 'Cache-Control': 'no-cache' };
+    for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
+      const value = upstream.headers.get(name);
+      if (value) out[name] = value;
+    }
+    if (!out['accept-ranges'] && upstream.status === 206) out['accept-ranges'] = 'bytes';
+    res.writeHead(upstream.status, out);
+    if (req.method === 'HEAD' || !upstream.body) {
+      upstream.body?.cancel().catch(() => {});
+      return res.end();
+    }
+    Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
+  }
+
+  // Qidiruv va saralash uchun oldindan hisoblangan maydonlar
+  const indexed = movies.map((movie) => ({
+    movie,
+    title: normalizeText(movie.title),
+    genres: String(movie.genre || '').split(',').map((g) => g.trim().toLocaleLowerCase('uz')).filter(Boolean),
+    created: String(movie.createdTime || '')
+  }));
+  const sorters = {
+    new: (a, b) => b.created.localeCompare(a.created),
+    rating: (a, b) => (Number(b.movie.rating) || 0) - (Number(a.movie.rating) || 0),
+    year: (a, b) => (Number(b.movie.year) || 0) - (Number(a.movie.year) || 0)
+  };
+  const genres = getGenres();
+
+  function authUser(req) {
+    return verifyInitData(req.headers['x-telegram-init-data'], botToken);
+  }
+
+  async function handleApi(req, res, url) {
+    const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
+
+    if (req.method === 'GET' && parts[1] === 'meta') {
+      return sendJson(res, 200, { total: movies.length, genres });
+    }
+
+    if (req.method === 'GET' && parts[1] === 'movies' && parts.length === 2) {
+      const q = normalizeText(url.searchParams.get('q') || '');
+      const genre = String(url.searchParams.get('genre') || '').toLocaleLowerCase('uz');
+      const sort = sorters[url.searchParams.get('sort')] ? url.searchParams.get('sort') : 'new';
+      const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+      const limit = Math.min(60, Math.max(1, Number(url.searchParams.get('limit')) || 30));
+
+      let list = indexed;
+      if (q) {
+        const upper = q.toUpperCase();
+        list = list.filter((item) => item.title.includes(q) || item.movie.code === upper);
+      }
+      if (genre) list = list.filter((item) => item.genres.includes(genre));
+      list = [...list].sort(sorters[sort]);
+
+      return sendJson(res, 200, {
+        total: list.length,
+        items: list.slice(offset, offset + limit).map((item) => toListItem(item.movie))
+      });
+    }
+
+    if (req.method === 'GET' && parts[1] === 'random') {
+      const movie = movies[Math.floor(Math.random() * movies.length)];
+      return sendJson(res, 200, toDetail(movie));
+    }
+
+    if (req.method === 'GET' && parts[1] === 'play' && parts[2]) {
+      const movie = findByCode(decodeURIComponent(parts[2]));
+      if (!movie) return sendJson(res, 404, { error: 'Kino topilmadi' });
+      const found = await resolveMovie(movie);
+      if (!found) return sendJson(res, 404, { error: 'Bu kinoning video manbasi hozir ishlamayapti' });
+      return sendJson(res, 200, {
+        kind: found.kind,
+        direct: found.url,
+        proxy: proxyUrl(found.url, found.referer)
+      });
+    }
+
+    if (req.method === 'GET' && parts[1] === 'movies' && parts[2]) {
+      const movie = findByCode(decodeURIComponent(parts[2]));
+      if (!movie) return sendJson(res, 404, { error: 'Kino topilmadi' });
+      return sendJson(res, 200, toDetail(movie));
+    }
+
+    // Quyidagilar faqat Telegram ichidan (imzolangan initData bilan) ishlaydi
+    const user = authUser(req);
+    if (!user) return sendJson(res, 401, { error: 'Telegram orqali oching' });
+    const userId = String(user.id);
+
+    if (req.method === 'GET' && parts[1] === 'favorites') {
+      const codes = favorites[userId] || [];
+      return sendJson(res, 200, {
+        codes,
+        items: codes.map(findByCode).filter(Boolean).map(toListItem)
+      });
+    }
+
+    if (req.method === 'POST' && parts[1] === 'favorites' && parts[2]) {
+      const movie = findByCode(decodeURIComponent(parts[2]));
+      if (!movie) return sendJson(res, 404, { error: 'Kino topilmadi' });
+      favorites[userId] = favorites[userId] || [];
+      const index = favorites[userId].indexOf(movie.code);
+      if (index >= 0) favorites[userId].splice(index, 1);
+      else favorites[userId].push(movie.code);
+      saveFavorites();
+      return sendJson(res, 200, { favorite: index < 0 });
+    }
+
+    if (req.method === 'POST' && parts[1] === 'send' && parts[2]) {
+      const movie = findByCode(decodeURIComponent(parts[2]));
+      if (!movie) return sendJson(res, 404, { error: 'Kino topilmadi' });
+      try {
+        await sendMovieTo(telegram, user.id, movie);
+        return sendJson(res, 200, { ok: true });
+      } catch (error) {
+        console.error('Mini app: yuborishda xato', error.message);
+        return sendJson(res, 502, { error: 'Yuborib bo‘lmadi. Avval botga /start bosing.' });
+      }
+    }
+
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/')) {
+      handleApi(req, res, url).catch((error) => {
+        console.error('API xatosi:', error);
+        sendJson(res, 500, { error: 'Server xatosi' });
+      });
+      return;
+    }
+    if (url.pathname === '/proxy' && (req.method === 'GET' || req.method === 'HEAD')) {
+      handleProxy(req, res, url).catch((error) => {
+        console.error('Proxy xatosi:', error.message);
+        if (!res.headersSent) res.writeHead(502);
+        res.end();
+      });
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      return res.end();
+    }
+    serveStatic(req, res, url.pathname);
+  });
+
+  server.listen(port, () => {
+    console.log(`Mini app server: http://localhost:${port}`);
+  });
+  return server;
+}
+
+module.exports = { startServer, verifyInitData, candidateUrls };

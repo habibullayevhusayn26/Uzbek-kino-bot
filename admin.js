@@ -35,7 +35,7 @@ function readJson(req, limit = MAX_JSON) {
 const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const isHttpUrl = (value) => /^https?:\/\/[^\s]+$/i.test(value);
 
-function createAdmin({ movies, adminIds, saveMovies, reindex, findByCode, probe, forgetResolved, toDetail }) {
+function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetResolved, toDetail }) {
   const isAdmin = (user) => Boolean(user && adminIds.has(String(user.id)));
 
   function newCode() {
@@ -183,9 +183,8 @@ function createAdmin({ movies, adminIds, saveMovies, reindex, findByCode, probe,
           modifiedTime: now,
           addedBy: user.id
         };
-        movies.push(movie);
+        await movieStore.add(movie); // avval bazaga yoziladi, xato bo'lsa xotira o'zgarmaydi
         reindex();
-        await saveMovies();
         console.log(`Admin ${user.id} kino qo‘shdi: ${movie.title} (${movie.code})`);
         sendJson(res, 201, toDetail(movie));
         return true;
@@ -194,15 +193,13 @@ function createAdmin({ movies, adminIds, saveMovies, reindex, findByCode, probe,
       // Kinoni o'chirish
       if (req.method === 'DELETE' && parts[2] === 'movies' && parts[3]) {
         const movie = findByCode(decodeURIComponent(parts[3]));
-        const index = movie ? movies.indexOf(movie) : -1;
-        if (index < 0) {
+        if (!movie) {
           sendJson(res, 404, { error: 'Kino topilmadi' });
           return true;
         }
-        movies.splice(index, 1);
+        await movieStore.remove(movie);
         forgetResolved(movie.code);
         reindex();
-        await saveMovies();
         console.log(`Admin ${user.id} kinoni o‘chirdi: ${movie.title} (${movie.code})`);
         sendJson(res, 200, { ok: true });
         return true;

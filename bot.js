@@ -1,9 +1,11 @@
 require('dotenv').config();
 
-const fs = require('fs');
-const path = require('path');
 const { Telegraf, Markup } = require('telegraf');
+const { createStorage } = require('./storage');
 const { startServer, candidateUrls } = require('./server');
+const { createSearch } = require('./search');
+const { createGemini } = require('./gemini');
+const { createAiSearch } = require('./ai-search');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -19,21 +21,14 @@ if (WEBAPP_URL && !webAppEnabled) {
   console.warn('WEBAPP_URL https:// bilan boshlanishi kerak. Mini App tugmasi o‘chirildi.');
 }
 
-const moviesPath = path.join(__dirname, 'movies.json');
-const favoritesPath = path.join(__dirname, 'favorites.json');
+// Ma'lumotlar ombori: MongoDB (MONGODB_URI) yoki JSON fayllar
+const storage = createStorage();
 
-const movies = JSON.parse(fs.readFileSync(moviesPath, 'utf8')).map((movie, index) => ({
-  ...movie,
-  _localIndex: index,
-  code: String(movie.code || '').trim().toUpperCase()
-}));
-
-const favorites = fs.existsSync(favoritesPath)
-  ? JSON.parse(fs.readFileSync(favoritesPath, 'utf8'))
-  : {};
-
-function saveFavorites() {
-  fs.writeFileSync(favoritesPath, JSON.stringify(favorites, null, 2));
+// Kinolar xotirada ham saqlanadi (tez qidiruv uchun); manba — storage
+const movies = [];
+let codeIndex = new Map();
+function reindexCodes() {
+  codeIndex = new Map(movies.map((movie) => [movie.code, movie]));
 }
 
 // Adminlar: .env dagi ADMIN_IDS=123,456 (Telegram user ID)
@@ -42,20 +37,6 @@ const adminIds = new Set(
 );
 const isAdmin = (userId) => adminIds.has(String(userId));
 if (!adminIds.size) console.warn('ADMIN_IDS bo‘sh — admin panel hech kimga ochilmaydi.');
-
-// movies.json ni xavfsiz saqlash: avval vaqtinchalik faylga, keyin almashtirish.
-// Bir vaqtda kelgan saqlashlar navbat bilan bajariladi.
-let saveQueue = Promise.resolve();
-function saveMovies() {
-  saveQueue = saveQueue.catch(() => {}).then(async () => {
-    const data = movies.map(({ _localIndex, ...movie }) => movie);
-    const json = JSON.stringify(data, null, 2).replace(/\n/g, '\r\n');
-    const tmp = `${moviesPath}.tmp`;
-    await fs.promises.writeFile(tmp, json);
-    await fs.promises.rename(tmp, moviesPath);
-  });
-  return saveQueue;
-}
 
 function escapeHtml(value) {
   return String(value || '')
@@ -86,16 +67,17 @@ function mainKeyboard(userId) {
 }
 
 function findByCode(code) {
-  return movies.find((movie) => movie.code === String(code).trim().toUpperCase());
+  return codeIndex.get(String(code || '').trim().toUpperCase());
 }
 
-function searchMovies(query) {
-  const normalized = normalizeText(query);
-  if (!normalized) return [];
-  return movies
-    .filter((movie) => normalizeText(movie.title).includes(normalized))
-    .slice(0, 60);
-}
+// Qidiruv: lokal (xatolarga chidamli) + Gemini AI (agar GEMINI_API_KEY bo'lsa)
+const search = createSearch(movies);
+const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
+const gemini = GEMINI_API_KEY
+  ? createGemini({ apiKey: GEMINI_API_KEY, model: String(process.env.GEMINI_MODEL || '').trim() || undefined })
+  : null;
+if (!gemini) console.warn('GEMINI_API_KEY yo‘q — qidiruv AI’siz (faqat lokal) ishlaydi.');
+const aiSearch = createAiSearch({ search, gemini, getGenres, findByCode });
 
 function getGenres() {
   const genres = new Map();
@@ -181,6 +163,21 @@ function sendMovie(ctx, movie) {
 const bot = new Telegraf(token);
 const pendingSearch = new Map();
 
+// Foydalanuvchilarni bazaga yozish (har bir foydalanuvchi uchun soatiga bir martadan ko'p emas)
+const userSeen = new Map();
+bot.use((ctx, next) => {
+  const user = ctx.from;
+  if (user && !user.is_bot) {
+    const last = userSeen.get(user.id) || 0;
+    if (Date.now() - last > 60 * 60 * 1000) {
+      userSeen.set(user.id, Date.now());
+      if (userSeen.size > 50000) userSeen.clear();
+      storage.saveUser(user).catch((error) => console.warn('Foydalanuvchini saqlab bo‘lmadi:', error.message));
+    }
+  }
+  return next();
+});
+
 bot.start(async (ctx) => {
   await ctx.reply(
     `Assalomu alaykum! ${movies.length.toLocaleString('uz')} ta kino bazasi bilan ishlayman.`,
@@ -198,6 +195,25 @@ bot.command('admin', async (ctx) => {
 });
 
 bot.command('id', (ctx) => ctx.reply(`Sizning Telegram ID: ${ctx.from.id}`));
+
+// Admin: statistika
+bot.command('stats', async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return;
+  const s = await storage.stats();
+  await ctx.reply(
+    `📊 Statistika (${storage.kind === 'mongodb' ? 'MongoDB' : 'JSON'})\n` +
+    `🎬 Kinolar: ${s.movies.toLocaleString('uz')}\n` +
+    `👤 Foydalanuvchilar: ${s.users.toLocaleString('uz')}\n` +
+    `⭐ Sevimlilar: ${s.favorites.toLocaleString('uz')}`
+  );
+});
+
+// Admin: bazani qayta yuklash (MongoDB'da qo'lda o'zgartirish kiritilgan bo'lsa)
+bot.command('reload', async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return;
+  const count = await reloadMovies();
+  await ctx.reply(`🔄 Qayta yuklandi: ${count.toLocaleString('uz')} ta kino`);
+});
 
 bot.hears('🔎 Kino qidirish', async (ctx) => {
   pendingSearch.set(ctx.chat.id, true);
@@ -225,8 +241,7 @@ bot.hears('🎭 Janrlar', async (ctx) => {
 });
 
 bot.hears('⭐ Sevimlilar', async (ctx) => {
-  const userId = String(ctx.from.id);
-  const codes = favorites[userId] || [];
+  const codes = await storage.getFavorites(ctx.from.id);
   const items = codes.map(findByCode).filter(Boolean);
   if (!items.length) return ctx.reply('Sevimlilar ro‘yxati bo‘sh.');
   const page = paginate(items, 0);
@@ -248,12 +263,19 @@ bot.on('text', async (ctx) => {
   const exact = findByCode(text);
   if (exact) return sendMovie(ctx, exact);
 
-  const results = searchMovies(text);
-  if (!results.length) return ctx.reply('Hech narsa topilmadi.');
+  ctx.sendChatAction('typing').catch(() => {});
+  const result = await aiSearch.smartSearch(text, { userKey: String(ctx.from.id) });
+  const results = result.movies;
+  if (!results.length) {
+    return ctx.reply(result.ai ? '🤖 AI ham bazadan mos kino topa olmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi.');
+  }
   if (results.length === 1) return sendMovie(ctx, results[0]);
 
-  const page = paginate(results, 0);
-  await ctx.reply(`Topildi: ${page.total} ta kino`, listKeyboard(page.items, page.page, 'search', page.totalPages));
+  const page = paginate(results, 0, 10);
+  const header = result.ai
+    ? `✨ AI qidiruv: ${page.total} ta kino${result.note ? `\n💡 ${result.note}` : ''}`
+    : `Topildi: ${page.total} ta kino`;
+  await ctx.reply(header, listKeyboard(page.items, page.page, 'search', page.totalPages));
 });
 
 bot.action(/^movie:(.+)$/i, async (ctx) => {
@@ -262,18 +284,10 @@ bot.action(/^movie:(.+)$/i, async (ctx) => {
 });
 
 bot.action(/^fav:(.+)$/i, async (ctx) => {
-  const code = ctx.match[1].toUpperCase();
-  const userId = String(ctx.from.id);
-  favorites[userId] = favorites[userId] || [];
-  const index = favorites[userId].indexOf(code);
-  if (index >= 0) {
-    favorites[userId].splice(index, 1);
-    await ctx.answerCbQuery('Sevimlilardan olib tashlandi');
-  } else {
-    favorites[userId].push(code);
-    await ctx.answerCbQuery('Sevimlilarga qo‘shildi');
-  }
-  saveFavorites();
+  const movie = findByCode(ctx.match[1]);
+  if (!movie) return ctx.answerCbQuery('Kino topilmadi');
+  const favorite = await storage.toggleFavorite(ctx.from.id, movie.code);
+  await ctx.answerCbQuery(favorite ? 'Sevimlilarga qo‘shildi' : 'Sevimlilardan olib tashlandi');
 });
 
 bot.action(/^genre:(.+)$/i, async (ctx) => {
@@ -292,41 +306,85 @@ bot.catch((error, ctx) => {
   ctx?.reply('Xatolik yuz berdi. Keyinroq qayta urinib ko‘ring.').catch(() => {});
 });
 
-const server = startServer({
-  movies,
-  favorites,
-  saveFavorites,
-  findByCode,
-  normalizeText,
-  getGenres,
-  sendMovieTo,
-  telegram: bot.telegram,
-  botToken: token,
-  port: PORT,
-  adminIds,
-  saveMovies
-});
+let server;
+let reindexServer = () => {};
 
-if (webAppEnabled) {
-  // Chat pastidagi "Menu" tugmasini Mini App'ga aylantirish
-  bot.telegram.setChatMenuButton({
-    menuButton: { type: 'web_app', text: '🎬 Kinolar', web_app: { url: WEBAPP_URL } }
-  }).catch((error) => console.warn('Menu tugmasini o‘rnatib bo‘lmadi:', error.message));
+// Kinolarni ombordan xotiraga (qayta) yuklash
+async function reloadMovies() {
+  const loaded = await storage.loadMovies();
+  movies.splice(0, movies.length, ...loaded);
+  reindexCodes();
+  reindexServer(); // qidiruv indeksi, janrlar, AI kesh
+  return movies.length;
 }
 
-// bot.launch() polling to'xtaguncha resolve bo'lmaydi, shuning uchun onLaunch ishlatamiz
-bot.launch(() => {
-  console.log(`Kino bot ishga tushdi. ${movies.length} ta kino yuklandi.`);
-  if (webAppEnabled) console.log(`Mini App: ${WEBAPP_URL}`);
-  else console.log('Mini App tugmasi o‘chiq: .env ga WEBAPP_URL=https://... qo‘shing.');
-}).catch((error) => {
-  console.error('Botni ishga tushirib bo‘lmadi:', error);
+// Admin panel shu funksiyalar orqali bazani o'zgartiradi:
+// avval bazaga yoziladi, muvaffaqiyatli bo'lsa — xotiraga
+const movieStore = {
+  async add(movie) {
+    await storage.insertMovie(movie);
+    movies.push(movie);
+    codeIndex.set(movie.code, movie);
+  },
+  async remove(movie) {
+    await storage.deleteMovie(movie.code);
+    const index = movies.indexOf(movie);
+    if (index >= 0) movies.splice(index, 1);
+    codeIndex.delete(movie.code);
+  }
+};
+
+async function main() {
+  await storage.init();
+  await reloadMovies();
+  search.rebuild();
+
+  server = startServer({
+    movies,
+    storage,
+    findByCode,
+    normalizeText,
+    getGenres,
+    sendMovieTo,
+    telegram: bot.telegram,
+    botToken: token,
+    port: PORT,
+    adminIds,
+    movieStore,
+    search,
+    aiSearch
+  });
+  reindexServer = server.reindex;
+
+  if (webAppEnabled) {
+    // Chat pastidagi "Menu" tugmasini Mini App'ga aylantirish
+    bot.telegram.setChatMenuButton({
+      menuButton: { type: 'web_app', text: '🎬 Kinolar', web_app: { url: WEBAPP_URL } }
+    }).catch((error) => console.warn('Menu tugmasini o‘rnatib bo‘lmadi:', error.message));
+  }
+
+  // bot.launch() polling to'xtaguncha resolve bo'lmaydi, shuning uchun onLaunch ishlatamiz
+  bot.launch(() => {
+    console.log(`Kino bot ishga tushdi. ${movies.length} ta kino yuklandi (${storage.kind}).`);
+    if (webAppEnabled) console.log(`Mini App: ${WEBAPP_URL}`);
+    else console.log('Mini App tugmasi o‘chiq: .env ga WEBAPP_URL=https://... qo‘shing.');
+  }).catch((error) => {
+    console.error('Botni ishga tushirib bo‘lmadi:', error);
+    process.exit(1);
+  });
+}
+
+main().catch((error) => {
+  console.error('Ishga tushirishda xato:', error.message);
+  if (storage.kind === 'mongodb') console.error('MONGODB_URI to‘g‘riligini va IP ruxsatini (Atlas → Network Access) tekshiring.');
   process.exit(1);
 });
 
-function shutdown(signal) {
-  server.close();
-  bot.stop(signal);
+async function shutdown(signal) {
+  if (server) server.close();
+  try { bot.stop(signal); } catch {}
+  await storage.close().catch(() => {});
+  process.exit(0);
 }
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));

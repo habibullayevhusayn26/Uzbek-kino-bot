@@ -4,6 +4,8 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const { createAdmin, UPLOADS_DIR, QUALITIES } = require('./admin');
+const { createSearch } = require('./search');
+const { createAiSearch } = require('./ai-search');
 
 const WEBAPP_DIR = path.join(__dirname, 'webapp');
 // Brauzerga beriladigan tashqi kutubxonalar (node_modules dan)
@@ -133,8 +135,16 @@ function serveStatic(req, res, pathname) {
 }
 
 function startServer({
-  movies, favorites, saveFavorites, findByCode, normalizeText, getGenres, sendMovieTo, telegram, botToken, port,
-  adminIds = new Set(), saveMovies = async () => {}
+  movies, findByCode, normalizeText, getGenres, sendMovieTo, telegram, botToken, port,
+  adminIds = new Set(),
+  storage = memoryStorage(),
+  // Kino qo'shish/o'chirish: avval bazaga, keyin xotiraga (bot.js beradi)
+  movieStore = {
+    async add(movie) { movies.push(movie); },
+    async remove(movie) { const i = movies.indexOf(movie); if (i >= 0) movies.splice(i, 1); }
+  },
+  search = createSearch(movies),
+  aiSearch = createAiSearch({ search, gemini: null, getGenres, findByCode })
 }) {
   const toListItem = (movie) => ({
     code: movie.code,
@@ -284,6 +294,8 @@ function startServer({
   function reindex() {
     indexed = movies.map(indexMovie);
     genres = getGenres();
+    search.rebuild();
+    aiSearch.clearCache();
   }
   const sorters = {
     new: (a, b) => b.created.localeCompare(a.created),
@@ -294,7 +306,7 @@ function startServer({
   const admin = createAdmin({
     movies,
     adminIds,
-    saveMovies,
+    movieStore,
     reindex,
     findByCode,
     probe,
@@ -314,23 +326,42 @@ function startServer({
     }
 
     if (req.method === 'GET' && parts[1] === 'movies' && parts.length === 2) {
-      const q = normalizeText(url.searchParams.get('q') || '');
+      const q = String(url.searchParams.get('q') || '').trim().slice(0, 200);
       const genre = String(url.searchParams.get('genre') || '').toLocaleLowerCase('uz');
       const sort = sorters[url.searchParams.get('sort')] ? url.searchParams.get('sort') : 'new';
       const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
       const limit = Math.min(60, Math.max(1, Number(url.searchParams.get('limit')) || 30));
 
-      let list = indexed;
+      let list;
       if (q) {
-        const upper = q.toUpperCase();
-        list = list.filter((item) => item.title.includes(q) || item.movie.code === upper);
+        // Xatolarga chidamli qidiruv — eng mos natija birinchi (saralash tab'i e'tiborga olinmaydi)
+        const byCode = new Map(indexed.map((item) => [item.movie.code, item]));
+        list = search.search(q, { limit: 500 }).map((r) => byCode.get(r.movie.code)).filter(Boolean);
+      } else {
+        list = [...indexed].sort(sorters[sort]);
       }
       if (genre) list = list.filter((item) => item.genres.includes(genre));
-      list = [...list].sort(sorters[sort]);
 
       return sendJson(res, 200, {
         total: list.length,
         items: list.slice(offset, offset + limit).map((item) => toListItem(item.movie))
+      });
+    }
+
+    // Gemini AI qidiruv
+    if (req.method === 'GET' && parts[1] === 'ai-search') {
+      const q = String(url.searchParams.get('q') || '').trim().slice(0, 200);
+      if (!q) return sendJson(res, 400, { error: 'So‘rov bo‘sh' });
+      const user = authUser(req);
+      const userKey = user ? `u${user.id}` : `ip${req.socket.remoteAddress}`;
+      const result = await aiSearch.aiSearch(q, { userKey, limit: 24 });
+      return sendJson(res, 200, {
+        ai: result.ai,
+        aiEnabled: aiSearch.enabled,
+        note: result.note || '',
+        aiError: result.aiError || '',
+        total: result.movies.length,
+        items: result.movies.map(toListItem)
       });
     }
 
@@ -365,7 +396,7 @@ function startServer({
     if (await admin.handle(req, res, parts, user, sendJson)) return;
 
     if (req.method === 'GET' && parts[1] === 'favorites') {
-      const codes = favorites[userId] || [];
+      const codes = (await storage.getFavorites(userId)).filter((code) => findByCode(code));
       return sendJson(res, 200, {
         codes,
         items: codes.map(findByCode).filter(Boolean).map(toListItem)
@@ -375,12 +406,8 @@ function startServer({
     if (req.method === 'POST' && parts[1] === 'favorites' && parts[2]) {
       const movie = findByCode(decodeURIComponent(parts[2]));
       if (!movie) return sendJson(res, 404, { error: 'Kino topilmadi' });
-      favorites[userId] = favorites[userId] || [];
-      const index = favorites[userId].indexOf(movie.code);
-      if (index >= 0) favorites[userId].splice(index, 1);
-      else favorites[userId].push(movie.code);
-      saveFavorites();
-      return sendJson(res, 200, { favorite: index < 0 });
+      const favorite = await storage.toggleFavorite(userId, movie.code);
+      return sendJson(res, 200, { favorite });
     }
 
     if (req.method === 'POST' && parts[1] === 'send' && parts[2]) {
@@ -425,7 +452,26 @@ function startServer({
   server.listen(port, () => {
     console.log(`Mini app server: http://localhost:${port}`);
   });
-  return server;
+  return {
+    close: (callback) => server.close(callback),
+    reindex,
+    httpServer: server
+  };
+}
+
+// Test/lokal uchun: sevimlilarni faqat xotirada saqlaydigan ombor
+function memoryStorage() {
+  const favorites = new Map();
+  return {
+    async getFavorites(userId) { return [...(favorites.get(String(userId)) || [])]; },
+    async toggleFavorite(userId, code) {
+      const list = favorites.get(String(userId)) || [];
+      const index = list.indexOf(code);
+      if (index >= 0) list.splice(index, 1); else list.push(code);
+      favorites.set(String(userId), list);
+      return index < 0;
+    }
+  };
 }
 
 module.exports = { startServer, verifyInitData, candidateUrls };

@@ -158,7 +158,8 @@
 
   function reset() {
     state.offset = 0;
-    state.total = 0;
+    state.total = 0; // ko'rsatilgan kinolar
+    state.count = undefined; // umumiy son — faqat admin uchun server beradi
     state.done = false;
     state.requestId++;
     state.loading = false;
@@ -183,10 +184,12 @@
     return data;
   }
 
+  // Kinolar soni faqat adminlarga ko'rsatiladi (server faqat ularga total yuboradi)
+  const countText = (n) => (typeof n === 'number' ? `: ${n.toLocaleString('uz')} ta` : '');
   function renderAiCount(info) {
     countEl.textContent = info.aiError
-      ? `⚠️ ${info.aiError} — oddiy qidiruv natijalari: ${state.total} ta`
-      : `✨ AI natijalari: ${state.total} ta${info.note ? ' · ' + info.note : ''}`;
+      ? `⚠️ ${info.aiError} — oddiy qidiruv natijalari${countText(state.count)}`
+      : `✨ AI natijalari${countText(state.count)}${info.note ? ' · ' + info.note : ''}`;
   }
 
   // Lokal natija ishonchsiz bo'lsa — AI fonda tekshiradi va topsa natijani almashtiradi
@@ -199,7 +202,8 @@
       }
       state.ai = true;
       state.done = true;
-      state.total = data.total;
+      state.total = data.items.length;
+      state.count = data.total;
       state.aiInfo = data;
       grid.replaceChildren(...data.items.map(card));
       renderAiCount(data);
@@ -223,13 +227,15 @@
         state.favCodes = new Set(data.codes);
         items = data.items.reverse();
         state.total = items.length;
+        state.count = items.length; // o'zining sevimlilari soni
         state.done = true;
       } else if (state.ai && state.q) {
         // Gemini AI qidiruv
         const data = await fetchAi(state.q);
         if (id !== state.requestId) return;
         items = data.items;
-        state.total = data.total;
+        state.total = items.length;
+        state.count = data.total;
         state.done = true;
         state.aiInfo = data;
       } else {
@@ -242,15 +248,16 @@
         if (state.genre) params.set('genre', state.genre);
         const data = await api(`/api/movies?${params}`);
         items = data.items;
-        state.total = data.total;
         const firstPage = state.offset === 0;
         state.offset += items.length;
-        state.done = state.offset >= data.total || !items.length;
+        state.total = state.offset;
+        state.count = data.total;
+        state.done = !data.hasMore || !items.length;
         // Topildi, lekin aniq emas (xato yozilgan, boshqa tilda...) — AI fonda yordam beradi
-        state.needAi = Boolean(firstPage && data.total && state.q.length >= 3 && (data.topScore || 0) < 650);
+        state.needAi = Boolean(firstPage && items.length && state.q.length >= 3 && (data.topScore || 0) < 650);
 
         // Oddiy qidiruv hech narsa topmasa — avtomatik AI qidiruvga o'tamiz
-        if (!data.total && state.q.length >= 3 && id === state.requestId) {
+        if (firstPage && !items.length && state.q.length >= 3 && id === state.requestId) {
           state.ai = true;
           state.done = false;
           state.loading = false;
@@ -268,7 +275,7 @@
       if (aiMode) {
         renderAiCount(state.aiInfo || {});
       } else {
-        countEl.textContent = state.total ? `${state.total.toLocaleString('uz')} ta kino` : '';
+        countEl.textContent = state.count ? `${state.count.toLocaleString('uz')} ta kino` : '';
         if (state.needAi) {
           state.needAi = false;
           countEl.textContent += ' · ✨ AI tekshirmoqda…';
@@ -276,7 +283,7 @@
         }
       }
       statusEl.textContent = !state.total
-        ? (state.tab === 'fav' ? 'Sevimlilar ro‘yxati bo‘sh' : aiMode ? 'Bazadan mos kino topilmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi')
+        ? (state.tab === 'fav' ? 'Sevimlilar ro‘yxati bo‘sh' : aiMode ? 'Mos kino topilmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi')
         : '';
     } catch (error) {
       if (id !== state.requestId) return;
@@ -1082,7 +1089,8 @@
     // kompyuterda ikki marta bosish — to'liq ekran (telefonda bu oldinga/orqaga o'tkazish uchun band)
     if (isDesktop || !('ontouchstart' in window)) video.addEventListener('dblclick', (event) => { event.preventDefault(); videoFs.toggle(); });
 
-    const attempts = [source.direct, location.origin + source.proxy];
+    // manba havolasi brauzerga berilmaydi: video server orqali (shifrlangan, vaqtinchalik havola)
+    const attempts = [source.direct, source.src && location.origin + source.src].filter(Boolean);
     let attempt = -1;
 
     function fail() {

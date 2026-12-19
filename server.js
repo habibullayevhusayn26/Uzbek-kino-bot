@@ -16,6 +16,12 @@ const VENDOR_FILES = {
 const UA = 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36';
 const BAD_HOSTS = new Set(['counter.yadro.ru']);
 
+// Foydalanuvchiga ko'rsatiladigan matndan havola va sayt nomlarini olib tashlash (manba ko'rinmasin)
+const DOMAIN_RE = /(?:https?:\/\/\S+|\b(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|uz|ru|me|tv|biz|io|club|pro|xyz|site|online|info|cc|to|su|kz|top|live|app|dev)\b\S*|(?:^|\s)t\.me\/\S+|(?:^|\s)@[a-z0-9_]{4,})/gi;
+function publicText(text) {
+  return String(text || '').replace(DOMAIN_RE, ' ').replace(/[ \t]{2,}/g, ' ').replace(/\s+([.,!?;:])/g, '$1').trim();
+}
+
 // Kinoning barcha mumkin bo'lgan video havolalari (faqat to'liq http(s) manzillar)
 function candidateUrls(movie) {
   const list = [movie.streamUrl, movie.videoUrl, movie.cdnUrl, ...(Array.isArray(movie.altUrls) ? movie.altUrls : [])];
@@ -158,24 +164,89 @@ function startServer({
     genre: movie.genre || '',
     rating: movie.rating || null,
     quality: movie.quality || '',
-    poster: movie.poster || movie.posterImage || movie.thumbnail || ''
+    poster: publicPoster(movie)
   });
 
   const toDetail = (movie) => ({
     ...toListItem(movie),
-    description: movie.description || '',
+    description: publicText(movie.description),
     playable: candidateUrls(movie).length > 0
   });
 
-  // ---------- video: ishlaydigan manbani topish ----------
-  const proxyKey = crypto.createHmac('sha256', 'kinobot-proxy').update(botToken).digest();
-  const sign = (value) => crypto.createHmac('sha256', proxyKey).update(value).digest('base64url').slice(0, 32);
+  // ---------- video: manba havolasi foydalanuvchiga ko'rinmaydi ----------
+  // Brauzer faqat /v/<shifrlangan token> ni ko'radi: ichida manba havolasi (AES-256-GCM),
+  // token 12 soatdan keyin eskiradi va uni o'zgartirib bo'lmaydi (ochiq proxy emas).
+  const videoKey = crypto.createHash('sha256').update(`kinobot-video:${botToken}`).digest();
+  const TOKEN_TTL = 12 * 3600;
 
   function proxyUrl(url, referer = '') {
-    const params = new URLSearchParams({ u: url });
-    if (referer) params.set('r', referer);
-    params.set('s', sign(`${url}\n${referer}`));
-    return `/proxy?${params}`;
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', videoKey, iv);
+    const payload = JSON.stringify({ u: url, r: referer, e: Math.floor(Date.now() / 1000) + TOKEN_TTL });
+    const body = Buffer.concat([cipher.update(payload, 'utf8'), cipher.final()]);
+    return `/v/${Buffer.concat([iv, body, cipher.getAuthTag()]).toString('base64url')}`;
+  }
+
+  function openToken(token) {
+    try {
+      const raw = Buffer.from(token, 'base64url');
+      if (raw.length < 29) return null;
+      const decipher = crypto.createDecipheriv('aes-256-gcm', videoKey, raw.subarray(0, 12));
+      decipher.setAuthTag(raw.subarray(raw.length - 16));
+      const data = JSON.parse(Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]).toString('utf8'));
+      if (!data.u || !(data.e > Date.now() / 1000)) return null;
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
+  // ---------- posterlar ham server orqali (manba sayt ko'rinmasin) ----------
+  const posterSource = (movie) => movie.poster || movie.posterImage || movie.thumbnail || '';
+  function publicPoster(movie) {
+    const src = posterSource(movie);
+    if (!src) return '';
+    if (src.startsWith('/')) return src; // bazadagi poster (/posters/...)
+    if (!/^https?:\/\//i.test(src)) return '';
+    const version = crypto.createHash('sha1').update(src).digest('hex').slice(0, 8); // tahrirlansa — yangi rasm
+    return `/img/${encodeURIComponent(movie.code)}?v=${version}`;
+  }
+
+  async function handleImage(req, res, code) {
+    const movie = findByCode(code);
+    const src = movie ? posterSource(movie) : '';
+    const notFound = () => {
+      if (!res.headersSent) res.writeHead(404, { 'Cache-Control': 'public, max-age=300' });
+      res.end();
+    };
+    if (!/^https?:\/\//i.test(src)) return notFound();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    res.on('close', () => controller.abort());
+    let upstream;
+    try {
+      upstream = await fetch(src, { headers: { 'User-Agent': UA, Accept: 'image/*' }, redirect: 'follow', signal: controller.signal });
+    } catch {
+      clearTimeout(timer);
+      return notFound();
+    }
+    clearTimeout(timer);
+    const type = upstream.headers.get('content-type') || '';
+    const length = Number(upstream.headers.get('content-length')) || 0;
+    if (!upstream.ok || !/^image\//i.test(type) || length > 8 * 1024 * 1024 || !upstream.body) {
+      upstream.body?.cancel().catch(() => {});
+      return notFound();
+    }
+    res.writeHead(200, {
+      'Content-Type': type,
+      ...(length ? { 'Content-Length': length } : {}),
+      'Cache-Control': 'public, max-age=604800'
+    });
+    if (req.method === 'HEAD') {
+      upstream.body.cancel().catch(() => {});
+      return res.end();
+    }
+    Readable.fromWeb(upstream.body).on('error', () => res.destroy()).pipe(res);
   }
 
   const resolveCache = new Map(); // code -> { expires, value | promise }
@@ -227,16 +298,14 @@ function startServer({
   }
 
   // ---------- video proxy (imzolangan havolalar bilan, ochiq proxy emas) ----------
-  async function handleProxy(req, res, url) {
-    const target = url.searchParams.get('u') || '';
-    const referer = url.searchParams.get('r') || '';
-    const signature = url.searchParams.get('s') || '';
-    const expected = sign(`${target}\n${referer}`);
-    if (!target || signature.length !== expected.length
-      || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+  async function handleProxy(req, res, token) {
+    const data = openToken(token);
+    if (!data) {
       res.writeHead(403);
       return res.end('Forbidden');
     }
+    const target = data.u;
+    const referer = data.r || '';
 
     const controller = new AbortController();
     res.on('close', () => controller.abort());
@@ -328,8 +397,11 @@ function startServer({
   async function handleApi(req, res, url) {
     const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
 
+    // Kinolar soni kabi ichki ma'lumotlar faqat adminlarga
+    const viewerIsAdmin = admin.isAdmin(authUser(req));
+
     if (req.method === 'GET' && parts[1] === 'meta') {
-      return sendJson(res, 200, { total: movies.length, genres, qualities: QUALITIES });
+      return sendJson(res, 200, { genres, qualities: QUALITIES, ...(viewerIsAdmin ? { total: movies.length } : {}) });
     }
 
     if (req.method === 'GET' && parts[1] === 'movies' && parts.length === 2) {
@@ -353,7 +425,8 @@ function startServer({
       if (genre) list = list.filter((item) => item.genres.includes(genre));
 
       return sendJson(res, 200, {
-        total: list.length,
+        hasMore: offset + limit < list.length,
+        ...(viewerIsAdmin ? { total: list.length } : {}),
         topScore, // Mini App: past bo'lsa — AI qidiruvni avtomatik ishga tushiradi
         items: list.slice(offset, offset + limit).map((item) => toListItem(item.movie))
       });
@@ -371,7 +444,7 @@ function startServer({
         aiEnabled: aiSearch.enabled,
         note: result.note || '',
         aiError: result.aiError || '',
-        total: result.movies.length,
+        ...(viewerIsAdmin ? { total: result.movies.length } : {}),
         items: result.movies.map(toListItem)
       });
     }
@@ -388,8 +461,10 @@ function startServer({
       if (!found) return sendJson(res, 404, { error: 'Bu kinoning video manbasi hozir ishlamayapti' });
       return sendJson(res, 200, {
         kind: found.kind,
-        direct: found.url,
-        proxy: proxyUrl(found.url, found.referer)
+        // manba havolasi berilmaydi — video faqat server orqali (shifrlangan, vaqtinchalik havola)
+        src: proxyUrl(found.url, found.referer),
+        // VIDEO_DIRECT=1: trafikni tejash uchun to'g'ridan-to'g'ri ham (bunda manba havolasi ko'rinadi)
+        ...(process.env.VIDEO_DIRECT === '1' ? { direct: found.url } : {})
       });
     }
 
@@ -473,8 +548,15 @@ function startServer({
       });
       return;
     }
-    if (url.pathname === '/proxy' && (req.method === 'GET' || req.method === 'HEAD')) {
-      handleProxy(req, res, url).catch((error) => {
+    if (url.pathname.startsWith('/img/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      handleImage(req, res, decodeURIComponent(url.pathname.slice('/img/'.length))).catch(() => {
+        if (!res.headersSent) res.writeHead(404);
+        res.end();
+      });
+      return;
+    }
+    if (url.pathname.startsWith('/v/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      handleProxy(req, res, url.pathname.slice('/v/'.length)).catch((error) => {
         console.error('Proxy xatosi:', error.message);
         if (!res.headersSent) res.writeHead(502);
         res.end();
@@ -522,4 +604,4 @@ function memoryStorage() {
   };
 }
 
-module.exports = { startServer, verifyInitData, candidateUrls };
+module.exports = { startServer, verifyInitData, candidateUrls, publicText };

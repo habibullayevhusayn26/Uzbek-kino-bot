@@ -2,7 +2,7 @@ require('dotenv').config();
 
 const { Telegraf, Markup } = require('telegraf');
 const { createStorage } = require('./storage');
-const { startServer, candidateUrls } = require('./server');
+const { startServer, candidateUrls, publicText } = require('./server');
 const { createSearch } = require('./search');
 const { createGemini } = require('./gemini');
 const { createAiSearch } = require('./ai-search');
@@ -109,8 +109,9 @@ function movieCaption(movie) {
   if (movie.rating) parts.push(`⭐ ${escapeHtml(movie.rating)}`);
   if (movie.code) parts.push(`🔑 Kod: <code>${escapeHtml(movie.code)}</code>`);
   if (movie.description) {
-    const description = String(movie.description).replace(/\s+/g, ' ').slice(0, 350);
-    parts.push(`\n${escapeHtml(description)}${String(movie.description).length > 350 ? '...' : ''}`);
+    const clean = publicText(movie.description).replace(/\s+/g, ' '); // havola va sayt nomlarisiz
+    const description = clean.slice(0, 350);
+    if (description) parts.push(`\n${escapeHtml(description)}${clean.length > 350 ? '...' : ''}`);
   }
   return parts.join('\n');
 }
@@ -122,7 +123,7 @@ function movieKeyboard(movie, { admin = false } = {}) {
     rows.push([Markup.button.webApp('▶️ Mini App’da ko‘rish', `${WEBAPP_URL}/?code=${encodeURIComponent(movie.code)}`)]);
   }
   const buttons = [];
-  if (url) buttons.push(Markup.button.url('🔗 Havola', url));
+  if (url && admin) buttons.push(Markup.button.url('🔗 Havola', url)); // manba havolasi faqat adminlarga
   buttons.push(Markup.button.callback('⭐ Sevimli', `fav:${movie.code}`));
   rows.push(buttons);
   if (admin) {
@@ -199,7 +200,8 @@ bot.use((ctx, next) => {
 
 bot.start(async (ctx) => {
   await ctx.reply(
-    `Assalomu alaykum! ${movies.length.toLocaleString('uz')} ta kino bazasi bilan ishlayman.`,
+    // kinolar soni va baza haqida foydalanuvchiga ma'lumot berilmaydi
+    'Assalomu alaykum! 🎬 Kino nomini, kodini yoki syujetini yozing — topib beraman.',
     mainKeyboard(ctx.from.id)
   );
 });
@@ -295,14 +297,14 @@ bot.on('text', async (ctx) => {
   const result = await aiSearch.smartSearch(text, { userKey: String(ctx.from.id) });
   const results = result.movies;
   if (!results.length) {
-    return ctx.reply(result.ai ? '🤖 AI ham bazadan mos kino topa olmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi.');
+    return ctx.reply(result.ai ? '🤖 AI ham mos kino topa olmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi.');
   }
   if (results.length === 1) return sendMovie(ctx, results[0]);
 
   const page = paginate(results, 0, 10);
   const header = result.ai
-    ? `✨ AI qidiruv: ${page.total} ta kino${result.note ? `\n💡 ${result.note}` : ''}`
-    : `Topildi: ${page.total} ta kino`;
+    ? `✨ AI qidiruv natijalari:${result.note ? `\n💡 ${result.note}` : ''}`
+    : '🔎 Topilgan kinolar:';
   await ctx.reply(header, listKeyboard(page.items, page.page, 'search', page.totalPages));
 });
 

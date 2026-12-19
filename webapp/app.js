@@ -777,7 +777,15 @@
       wrap.style.height = rotate ? `${w}px` : '';
     }
 
+    function setTgColors(color) {
+      if (!tg) return;
+      try { tg.setHeaderColor(color || 'bg_color'); } catch {}
+      try { tg.setBackgroundColor(color || 'bg_color'); } catch {}
+      try { if (tg.isVersionAtLeast('7.10')) tg.setBottomBarColor(color || 'bottom_bar_bg_color'); } catch {}
+    }
+
     function cleanup() {
+      if (mode === 'pseudo') setTgColors(null);
       mode = null;
       auto = false;
       try { screen.orientation.unlock(); } catch {}
@@ -794,14 +802,29 @@
       syncButton();
     }
 
-    async function enter({ automatic = false } = {}) {
+    let entering = false;
+    async function enter(options) {
+      if (entering) return; // fullscreen javobini kutayotganda qayta bosilsa
+      entering = true;
+      try { await enterNow(options); } finally { entering = false; }
+    }
+
+    async function enterNow({ automatic = false } = {}) {
       if (mode || !wrap) return;
       const v = video();
       auto = automatic;
       const request = wrap.requestFullscreen || wrap.webkitRequestFullscreen;
       if (!automatic && request) {
         try {
-          await request.call(wrap, { navigationUI: 'hide' });
+          // navigationUI: 'hide' — Android'da tizim panellari (soat, zaryad) ham yashiriladi
+          const result = request.call(wrap, { navigationUI: 'hide' });
+          // eski WebKit promise qaytarmaydi; ba'zi WebView'lar umuman javob bermaydi — 1.5 s kutamiz
+          await Promise.race([
+            result && result.then ? result : new Promise((resolve) => {
+              document.addEventListener('webkitfullscreenchange', resolve, { once: true });
+            }),
+            new Promise((resolve) => setTimeout(resolve, 1500))
+          ]);
           if (fsElement()) {
             mode = 'native';
             wrap.classList.add('fs-on');
@@ -830,6 +853,9 @@
         tgFsByUs = true;
         try { tg.requestFullscreen(); } catch {}
       }
+      // Tizim paneli (soat, zaryad) veb-sahifadan butunlay yashirib bo'lmaydi —
+      // hech bo'lmasa qora fonga singib ketsin
+      setTgColors('#000000');
       layout();
       syncButton();
     }
@@ -850,6 +876,17 @@
 
     const onFsChange = () => {
       if (mode === 'native' && !fsElement()) cleanup(); // tizim tugmasi/Esc bilan chiqildi
+      else if (mode === 'pseudo' && wrap && fsElement() === wrap) {
+        // fullscreen kechikib bo'lsa ham ishladi — zaxira rejimdan haqiqiysiga o'tamiz
+        setTgColors(null);
+        if (tgFsByUs) { tgFsByUs = false; try { tg.exitFullscreen(); } catch {} }
+        wrap.classList.remove('fs-pseudo', 'fs-rotated');
+        wrap.style.width = '';
+        wrap.style.height = '';
+        document.body.classList.remove('video-fs');
+        mode = 'native';
+        syncButton();
+      }
     };
     document.addEventListener('fullscreenchange', onFsChange);
     document.addEventListener('webkitfullscreenchange', onFsChange);
@@ -880,8 +917,31 @@
   // ---------- pleyer ----------
   // Tartib: 1) to'g'ridan-to'g'ri manba  2) xato bo'lsa — server proxy orqali
   let activeHls = null;
+  let activePlayer = null; // { video, seek } — klaviatura uchun
+
+  // Kompyuter klaviaturasi: ←/→ yoki J/L — 10 soniya, F — to'liq ekran, K/probel — pauza
+  window.addEventListener('keydown', (event) => {
+    if (!activePlayer || event.altKey || event.ctrlKey || event.metaKey) return;
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) return;
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    const deltas = { ArrowLeft: -10, ArrowRight: 10, j: -10, l: 10 };
+    let handled = true;
+    if (key in deltas) activePlayer.seek(deltas[key]);
+    else if (key === 'f') videoFs.toggle();
+    else if (key === 'k' || (key === ' ' && tag !== 'BUTTON')) {
+      const v = activePlayer.video;
+      if (v.paused) v.play().catch(() => {}); else v.pause();
+    } else handled = false;
+    if (handled) {
+      // brauzer pleyerining o'z tugmalari (masalan, 5 soniya) ishlab ketmasin
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
 
   function destroyPlayer() {
+    activePlayer = null;
     videoFs.detach();
     keepAwake.off();
     if (activeHls) {
@@ -922,9 +982,103 @@
     const info = el('div', { class: 'err' });
     const audioBox = el('div', { class: 'chips audio' });
     const fsBtn = el('button', { type: 'button', class: 'fs-btn', text: '⛶', onclick: () => { haptic(); videoFs.toggle(); } });
-    const wrap = el('div', { class: 'vwrap' }, [video, fsBtn]);
+
+    // ---------- 10 soniya orqaga / oldinga ----------
+    const hintLeft = el('div', { class: 'seek-hint left' });
+    const hintRight = el('div', { class: 'seek-hint right' });
+    let hintSum = 0;
+    let hintSide = 0;
+    let hintTimer = null;
+    function showSeekHint(delta) {
+      const side = Math.sign(delta);
+      if (side !== hintSide) hintSum = 0;
+      hintSide = side;
+      hintSum += Math.abs(delta);
+      const node = side < 0 ? hintLeft : hintRight;
+      (side < 0 ? hintRight : hintLeft).classList.remove('show');
+      node.textContent = side < 0 ? `⏪ ${hintSum} s` : `${hintSum} s ⏩`;
+      node.classList.remove('show');
+      void node.offsetWidth; // animatsiyani qaytadan boshlash
+      node.classList.add('show');
+      clearTimeout(hintTimer);
+      hintTimer = setTimeout(() => { node.classList.remove('show'); hintSum = 0; hintSide = 0; }, 800);
+    }
+    function seek(delta) {
+      if (!Number.isFinite(video.duration) || !video.duration) return;
+      video.currentTime = Math.max(0, Math.min(video.duration - 0.5, video.currentTime + delta));
+      showSeekHint(delta);
+      wake();
+    }
+    const seekBtn = (delta) => {
+      const btn = el('button', {
+        type: 'button',
+        class: `seek-btn ${delta < 0 ? 'back' : 'fwd'}`,
+        title: delta < 0 ? '10 soniya orqaga (←)' : '10 soniya oldinga (→)',
+        'aria-label': delta < 0 ? '10 soniya orqaga' : '10 soniya oldinga',
+        onclick: (event) => { event.stopPropagation(); haptic(); seek(delta); }
+      });
+      // aylana strelka (oldinga — ko'zgu aksi) va o'rtasida "10"
+      const arrow = '<path fill="currentColor" d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z"/>';
+      btn.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${delta < 0 ? arrow : `<g transform="translate(24 0) scale(-1 1)">${arrow}</g>`}`
+        + '<text x="12" y="15.6" text-anchor="middle" font-size="7" font-weight="700" fill="currentColor" font-family="system-ui, sans-serif">10</text></svg>';
+      return btn;
+    };
+
+    const wrap = el('div', { class: 'vwrap' }, [video, seekBtn(-10), seekBtn(10), hintLeft, hintRight, fsBtn]);
     container.replaceChildren(wrap, audioBox, info);
     videoFs.attach(wrap);
+    activePlayer = { video, seek };
+
+    // Tugmalar ko'rish paytida xalaqit bermasin: 2.5 soniya harakatsiz bo'lsa yashirinadi
+    let idleTimer = null;
+    function wake() {
+      wrap.classList.remove('idle');
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { if (!video.paused) wrap.classList.add('idle'); }, 2500);
+    }
+    ['pointermove', 'pointerdown'].forEach((type) => wrap.addEventListener(type, wake, { passive: true }));
+    video.addEventListener('play', wake);
+    video.addEventListener('pause', () => { clearTimeout(idleTimer); wrap.classList.remove('idle'); });
+
+    // Telefonda: videoning chap/o'ng tomonini ikki marta bosish — 10 soniya (YouTube'dagidek)
+    let lastTap = 0;
+    let lastSide = 0;
+    let tapStart = 0;
+    let streakSide = 0;
+    let streakUntil = 0;
+    let nativeDoubleTap = false; // brauzer pleyerining o'zi ikki marta bosishda o'tkazadimi (Android Chrome)
+    video.addEventListener('pointerup', (event) => {
+      if (nativeDoubleTap || event.pointerType !== 'touch' || !video.clientWidth) return;
+      // offsetX — videoning o'z koordinatasida (burilgan to'liq ekranda ham to'g'ri)
+      if (event.offsetY > video.clientHeight * 0.78) return; // pastdagi boshqaruv paneli
+      const x = event.offsetX / video.clientWidth;
+      const side = x < 0.4 ? -1 : x > 0.6 ? 1 : 0;
+      const now = performance.now();
+      if (!side) { lastTap = 0; return; }
+      if (side === streakSide && now < streakUntil) { // ketma-ket bosish: 20, 30... soniya
+        seek(10 * side);
+        streakUntil = now + 700;
+        return;
+      }
+      if (side === lastSide && now - lastTap < 320) {
+        lastTap = 0;
+        const before = tapStart;
+        setTimeout(() => {
+          // brauzer pleyeri o'zi o'tkazgan bo'lsa — ikki baravar sakramasin va bundan keyin unga qoldiramiz
+          if (Math.abs(video.currentTime - before) > 5) {
+            nativeDoubleTap = true;
+            return;
+          }
+          seek(10 * side);
+          streakSide = side;
+          streakUntil = performance.now() + 700;
+        }, 250);
+        return;
+      }
+      lastTap = now;
+      lastSide = side;
+      tapStart = video.currentTime;
+    });
     // kompyuterda ikki marta bosish — to'liq ekran (telefonda bu oldinga/orqaga o'tkazish uchun band)
     if (isDesktop || !('ontouchstart' in window)) video.addEventListener('dblclick', (event) => { event.preventDefault(); videoFs.toggle(); });
 
@@ -936,7 +1090,7 @@
       container.replaceChildren(
         el('div', { class: 'err', text: 'Video ochilmadi. Internetni tekshirib, qayta urinib ko‘ring.' }),
         el('div', { class: 'actions' }, [
-          el('button', { class: 'primary', text: '🔄 Qayta urinish', onclick: () => { attempt = -1; container.replaceChildren(wrap, audioBox, info); videoFs.attach(wrap); next(); } })
+          el('button', { class: 'primary', text: '🔄 Qayta urinish', onclick: () => { attempt = -1; container.replaceChildren(wrap, audioBox, info); videoFs.attach(wrap); activePlayer = { video, seek }; next(); } })
         ])
       );
     }

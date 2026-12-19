@@ -222,6 +222,57 @@ main { padding: 8px 12px calc(24px + env(safe-area-inset-bottom)); }
 }
 .fs-btn:hover, .fs-btn:focus-visible { opacity: 1; }
 
+/* 10 soniya orqaga / oldinga */
+.seek-btn {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  width: 54px;
+  height: 54px;
+  margin-top: -27px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .45);
+  color: #fff;
+  padding: 0;
+  cursor: pointer;
+  opacity: .85;
+  transition: opacity .2s, transform .1s;
+  -webkit-tap-highlight-color: transparent;
+}
+.seek-btn.back { left: 10%; }
+.seek-btn.fwd { right: 10%; }
+.seek-btn:hover, .seek-btn:focus-visible { opacity: 1; }
+.seek-btn:active { transform: scale(.92); }
+.seek-btn svg { display: block; width: 34px; height: 34px; margin: 0 auto; }
+@media (min-width: 900px) {
+  .seek-btn { width: 64px; height: 64px; margin-top: -32px; }
+  .seek-btn svg { width: 40px; height: 40px; }
+}
+.seek-hint {
+  position: absolute;
+  top: 50%;
+  z-index: 3;
+  margin-top: 36px;
+  padding: 5px 12px;
+  border-radius: 20px;
+  background: rgba(0, 0, 0, .6);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 600;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .25s;
+}
+.seek-hint.left { left: 10%; }
+.seek-hint.right { right: 10%; }
+.seek-hint.show { opacity: 1; transition: none; }
+
+/* Ko'rish paytida (2.5 s harakatsiz) tugmalar yashirinadi */
+.vwrap .fs-btn, .vwrap .seek-btn { transition: opacity .3s; }
+.vwrap.idle .fs-btn, .vwrap.idle .seek-btn { opacity: 0; pointer-events: none; }
+.vwrap.idle.fs-on { cursor: none; }
+
 /* To'liq ekran holati (brauzer fullscreen yoki CSS zaxira) */
 .vwrap.fs-on {
   background: #000;

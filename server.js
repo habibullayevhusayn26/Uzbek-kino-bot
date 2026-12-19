@@ -138,6 +138,8 @@ function startServer({
   movies, findByCode, normalizeText, getGenres, sendMovieTo, telegram, botToken, port,
   adminIds = new Set(),
   storage = memoryStorage(),
+  // Telegram webhook: { path, handler } — bot.js beradi (Render'da)
+  webhook = null,
   // Kino qo'shish/o'chirish: avval bazaga, keyin xotiraga (bot.js beradi)
   movieStore = {
     async add(movie) { movies.push(movie); },
@@ -427,6 +429,14 @@ function startServer({
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
+    if (webhook && req.method === 'POST' && url.pathname === webhook.path) {
+      Promise.resolve(webhook.handler(req, res)).catch((error) => {
+        console.error('Webhook xatosi:', error.message);
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      return;
+    }
     if (url.pathname.startsWith('/api/')) {
       handleApi(req, res, url).catch((error) => {
         console.error('API xatosi:', error);

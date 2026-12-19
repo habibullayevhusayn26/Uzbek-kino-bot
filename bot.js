@@ -13,8 +13,16 @@ if (!token) {
   process.exit(1);
 }
 
-// Mini App manzili (Telegram faqat https qabul qiladi)
-const WEBAPP_URL = String(process.env.WEBAPP_URL || '').trim().replace(/\/+$/, '');
+// Serverning ochiq manzili: WEBHOOK_URL yoki Render avtomatik beradigan RENDER_EXTERNAL_URL
+const PUBLIC_URL = String(process.env.WEBHOOK_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+// Rejim: webhook (serverda — 409 Conflict bo'lmaydi) yoki polling (kompyuterda)
+const BOT_MODE = String(process.env.BOT_MODE || (PUBLIC_URL ? 'webhook' : 'polling')).trim().toLowerCase();
+const WEBHOOK_PATH = '/telegram/webhook';
+// Telegram har bir so'rovda shu maxfiy kalitni yuboradi — begona so'rovlar rad etiladi
+const WEBHOOK_SECRET = require('crypto').createHash('sha256').update(`webhook:${token}`).digest('hex').slice(0, 48);
+
+// Mini App manzili (Telegram faqat https qabul qiladi). Render'da avtomatik olinadi.
+const WEBAPP_URL = String(process.env.WEBAPP_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
 const PORT = Number(process.env.PORT) || 3000;
 const webAppEnabled = WEBAPP_URL.startsWith('https://');
 if (WEBAPP_URL && !webAppEnabled) {
@@ -160,7 +168,8 @@ function sendMovie(ctx, movie) {
   return sendMovieTo(ctx.telegram, ctx.chat.id, movie);
 }
 
-const bot = new Telegraf(token);
+// TELEGRAM_API_ROOT — ixtiyoriy (o'z Bot API serveri yoki test uchun)
+const bot = new Telegraf(token, process.env.TELEGRAM_API_ROOT ? { telegram: { apiRoot: process.env.TELEGRAM_API_ROOT } } : {});
 const pendingSearch = new Map();
 
 // Foydalanuvchilarni bazaga yozish (har bir foydalanuvchi uchun soatiga bir martadan ko'p emas)
@@ -352,7 +361,10 @@ async function main() {
     adminIds,
     movieStore,
     search,
-    aiSearch
+    aiSearch,
+    webhook: BOT_MODE === 'webhook'
+      ? { path: WEBHOOK_PATH, handler: bot.webhookCallback(WEBHOOK_PATH, { secretToken: WEBHOOK_SECRET }) }
+      : null
   });
   reindexServer = server.reindex;
 
@@ -363,20 +375,63 @@ async function main() {
     }).catch((error) => console.warn('Menu tugmasini o‘rnatib bo‘lmadi:', error.message));
   }
 
-  // bot.launch() polling to'xtaguncha resolve bo'lmaydi, shuning uchun onLaunch ishlatamiz
-  bot.launch(() => {
-    console.log(`Kino bot ishga tushdi. ${movies.length} ta kino yuklandi (${storage.kind}).`);
+  const ready = () => {
+    console.log(`Kino bot ishga tushdi (${BOT_MODE}). ${movies.length} ta kino yuklandi (${storage.kind}).`);
     if (webAppEnabled) console.log(`Mini App: ${WEBAPP_URL}`);
     else console.log('Mini App tugmasi o‘chiq: .env ga WEBAPP_URL=https://... qo‘shing.');
-  }).catch((error) => {
-    console.error('Botni ishga tushirib bo‘lmadi:', error);
+  };
+
+  if (BOT_MODE === 'webhook') {
+    await startWebhook();
+    ready();
+  } else {
+    await startPolling(ready);
+  }
+}
+
+// Webhook: Telegram yangilanishlarni serverga o'zi yuboradi.
+// Bir nechta nusxa bo'lsa ham (masalan, Render deploy paytida) 409 Conflict bo'lmaydi.
+async function startWebhook() {
+  if (!PUBLIC_URL.startsWith('https://')) {
+    throw new Error('Webhook uchun https:// manzil kerak (WEBHOOK_URL yoki RENDER_EXTERNAL_URL)');
+  }
+  bot.botInfo = await bot.telegram.getMe();
+  const url = `${PUBLIC_URL}${WEBHOOK_PATH}`;
+  await bot.telegram.setWebhook(url, { secret_token: WEBHOOK_SECRET, drop_pending_updates: false });
+  console.log(`Webhook o‘rnatildi: ${url} (@${bot.botInfo.username})`);
+}
+
+// Polling: kompyuterda ishlatish uchun
+async function startPolling(onReady) {
+  // Bot serverda webhook bilan ishlayotgan bo'lsa, polling uni o'chirib yuboradi —
+  // production botni bexosdan to'xtatmaslik uchun ogohlantiramiz
+  const info = await bot.telegram.getWebhookInfo();
+  if (info.url && process.env.FORCE_POLLING !== '1') {
+    console.error(
+      `Bu bot hozir serverda webhook orqali ishlayapti: ${info.url}\n` +
+      'Kompyuterda ishga tushirsangiz, serverdagi bot to‘xtaydi.\n' +
+      'Baribir ishga tushirish uchun: FORCE_POLLING=1 npm start (keyin serverni qayta deploy qiling).'
+    );
     process.exit(1);
-  });
+  }
+
+  // 409 Conflict (boshqa nusxa ishlayapti) — o'chib qolmasdan kutib qayta urinamiz
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await bot.launch(onReady); // polling to'xtaguncha davom etadi
+      return;
+    } catch (error) {
+      if (error?.response?.error_code !== 409 || attempt >= 30) throw error;
+      const wait = Math.min(30, 5 * attempt);
+      console.warn(`409 Conflict: botning boshqa nusxasi ishlayapti. ${wait} soniyadan keyin qayta urinish (${attempt})...`);
+      await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+    }
+  }
 }
 
 main().catch((error) => {
   console.error('Ishga tushirishda xato:', error.message);
-  if (storage.kind === 'mongodb') console.error('MONGODB_URI to‘g‘riligini va IP ruxsatini (Atlas → Network Access) tekshiring.');
+  if (storage.kind === 'mongodb' && /mongo|querySrv|ENOTFOUND|ECONNREFUSED|Server selection|authentication/i.test(`${error.name} ${error.message}`)) console.error('MONGODB_URI to‘g‘riligini va IP ruxsatini (Atlas → Network Access) tekshiring.');
   process.exit(1);
 });
 

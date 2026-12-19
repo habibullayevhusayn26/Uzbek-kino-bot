@@ -89,7 +89,8 @@
     loading: false,
     done: false,
     requestId: 0,
-    favCodes: new Set()
+    favCodes: new Set(),
+    isAdmin: false
   };
 
   // ---------- yordamchilar ----------
@@ -349,15 +350,250 @@
         ])
       ]),
       player,
-      el('div', { class: 'actions' }, [playBtn, favBtn, sendBtn]),
+      el('div', { class: 'actions' }, [playBtn, favBtn, sendBtn, state.isAdmin ? deleteButton(movie) : null]),
       movie.description ? el('p', { class: 'desc', text: movie.description.replace(/\s+/g, ' ') }) : null
     );
 
+    openSheet();
+  }
+
+  function openSheet() {
     sheet.hidden = false;
     backdrop.hidden = false;
     sheet.scrollTop = 0;
     document.body.style.overflow = 'hidden';
     if (tg) tg.BackButton.show();
+  }
+
+  function confirmDialog(text) {
+    return new Promise((resolve) => {
+      if (tg && tg.isVersionAtLeast && tg.isVersionAtLeast('6.2')) tg.showConfirm(text, resolve);
+      else resolve(window.confirm(text));
+    });
+  }
+
+  // ---------- admin panel ----------
+  function deleteButton(movie) {
+    const btn = el('button', {
+      class: 'danger',
+      text: '🗑 O‘chirish',
+      onclick: async () => {
+        if (!(await confirmDialog(`“${movie.title}” bazadan o‘chirilsinmi?`))) return;
+        btn.disabled = true;
+        try {
+          await api(`/api/admin/movies/${encodeURIComponent(movie.code)}`, { method: 'DELETE' });
+          try { tg.HapticFeedback.notificationOccurred('success'); } catch {}
+          toast('Kino o‘chirildi');
+          closeDetail();
+          reset();
+        } catch (error) {
+          toast(error.message);
+          btn.disabled = false;
+        }
+      }
+    });
+    return btn;
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Faylni o‘qib bo‘lmadi'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Katta rasmni yuklashdan oldin kichraytiramiz (max 800px, JPEG)
+  async function shrinkImage(file) {
+    const dataUrl = await readFileAsDataUrl(file);
+    const img = await new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error('Rasm ochilmadi'));
+      image.src = dataUrl;
+    });
+    const scale = Math.min(1, 800 / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.width * scale);
+    canvas.height = Math.round(img.height * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.85);
+  }
+
+  async function openAdmin() {
+    if (!state.isAdmin) return toast('Siz admin emassiz');
+    destroyPlayer();
+    let meta = { genres: [], qualities: ['360P', '480P', '720P', '1080P', '2160P', 'HD'] };
+    try { meta = await api('/api/meta'); } catch {}
+
+    const field = (label, input, hint) => el('label', { class: 'field' }, [
+      el('span', { text: label }), input, hint ? el('small', { text: hint }) : null
+    ]);
+
+    const title = el('input', { type: 'text', maxlength: '200', placeholder: 'Masalan: Qasoskorlar: Final' });
+    const videoUrl = el('input', { type: 'url', placeholder: 'https://.../kino.mp4 yoki .m3u8' });
+    const checkResult = el('small', { class: 'check' });
+    const checkBtn = el('button', {
+      type: 'button',
+      class: 'mini',
+      text: '🔍 Tekshirish',
+      onclick: async () => {
+        if (!videoUrl.value.trim()) return toast('Avval havolani kiriting');
+        checkBtn.disabled = true;
+        checkResult.className = 'check';
+        checkResult.textContent = 'Tekshirilmoqda...';
+        try {
+          const r = await api('/api/admin/check', { method: 'POST', body: JSON.stringify({ url: videoUrl.value.trim() }) });
+          checkResult.className = `check ${r.ok ? 'ok' : 'bad'}`;
+          checkResult.textContent = r.ok ? `✅ Ishlayapti (${r.kind === 'hls' ? 'HLS' : 'video fayl'})` : '❌ Havola ochilmadi';
+        } catch (error) {
+          checkResult.className = 'check bad';
+          checkResult.textContent = error.message;
+        } finally {
+          checkBtn.disabled = false;
+        }
+      }
+    });
+
+    const posterUrl = el('input', { type: 'url', placeholder: 'https://.../poster.jpg' });
+    const posterPreview = posterImg('', '');
+    posterPreview.className = 'poster-preview';
+    const showPreview = () => {
+      posterPreview.style.visibility = posterUrl.value ? 'visible' : 'hidden';
+      if (posterUrl.value) posterPreview.src = posterUrl.value;
+    };
+    posterUrl.addEventListener('change', showPreview);
+    showPreview();
+    const posterFile = el('input', { type: 'file', accept: 'image/jpeg,image/png,image/webp', hidden: '' });
+    posterFile.addEventListener('change', async () => {
+      const file = posterFile.files[0];
+      if (!file) return;
+      uploadBtn.disabled = true;
+      uploadBtn.textContent = '⏳';
+      try {
+        const data = await shrinkImage(file);
+        const { url } = await api('/api/admin/upload', { method: 'POST', body: JSON.stringify({ data }) });
+        posterUrl.value = url;
+        showPreview();
+      } catch (error) {
+        toast(error.message);
+      } finally {
+        uploadBtn.disabled = false;
+        uploadBtn.textContent = '📤 Yuklash';
+        posterFile.value = '';
+      }
+    });
+    const uploadBtn = el('button', { type: 'button', class: 'mini', text: '📤 Yuklash', onclick: () => posterFile.click() });
+
+    const year = el('input', { type: 'number', min: '1900', max: '2100', inputmode: 'numeric', placeholder: String(new Date().getFullYear()) });
+    const rating = el('input', { type: 'number', min: '0', max: '10', step: '0.1', inputmode: 'decimal', placeholder: '7.5' });
+    const quality = el('select', {}, [
+      el('option', { value: '', text: '—' }),
+      ...meta.qualities.map((q) => el('option', { value: q, text: q }))
+    ]);
+    quality.value = '1080P';
+
+    const selectedGenres = new Set();
+    const genreBox = el('div', { class: 'chips wrap' });
+    const renderGenres = (list) => {
+      genreBox.replaceChildren(...list.map((g) => el('button', {
+        type: 'button',
+        class: selectedGenres.has(g) ? 'active' : '',
+        text: g,
+        onclick: (event) => {
+          if (selectedGenres.has(g)) selectedGenres.delete(g); else selectedGenres.add(g);
+          event.currentTarget.classList.toggle('active');
+        }
+      })));
+    };
+    const allGenres = [...meta.genres];
+    renderGenres(allGenres);
+    const newGenre = el('input', { type: 'text', maxlength: '40', placeholder: 'Yangi janr qo‘shish' });
+    const addGenreBtn = el('button', {
+      type: 'button',
+      class: 'mini',
+      text: '＋',
+      onclick: () => {
+        const g = newGenre.value.trim();
+        if (!g) return;
+        if (!allGenres.some((x) => x.toLowerCase() === g.toLowerCase())) allGenres.push(g);
+        selectedGenres.add(allGenres.find((x) => x.toLowerCase() === g.toLowerCase()));
+        newGenre.value = '';
+        renderGenres(allGenres);
+      }
+    });
+
+    const description = el('textarea', { rows: '4', maxlength: '4000', placeholder: 'Kino haqida qisqacha' });
+
+    const saveBtn = el('button', { type: 'submit', class: 'primary', text: '💾 Kinoni qo‘shish' });
+
+    async function submit(force = false) {
+      const payload = {
+        title: title.value,
+        videoUrl: videoUrl.value.trim(),
+        poster: posterUrl.value.trim(),
+        year: year.value,
+        rating: rating.value,
+        quality: quality.value,
+        genres: [...selectedGenres],
+        description: description.value,
+        force
+      };
+      if (!payload.title.trim()) return toast('Kino nomini kiriting');
+      if (!payload.videoUrl) return toast('Video havolasini kiriting');
+
+      saveBtn.disabled = true;
+      saveBtn.textContent = force ? '⏳ Saqlanmoqda...' : '⏳ Video tekshirilmoqda...';
+      try {
+        const res = await fetch('/api/admin/movies', {
+          method: 'POST',
+          headers: { 'X-Telegram-Init-Data': initData, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 422 && data.needConfirm) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = '💾 Kinoni qo‘shish';
+          if (await confirmDialog('Video havolasi hozir ochilmadi. Baribir saqlansinmi?')) return submit(true);
+          return;
+        }
+        if (!res.ok) throw new Error(data.error || `Xato ${res.status}`);
+
+        try { tg.HapticFeedback.notificationOccurred('success'); } catch {}
+        toast(`✅ Qo‘shildi. Kod: ${data.code}`);
+        state.tab = 'new';
+        document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'new'));
+        reset();
+        showDetail(data);
+      } catch (error) {
+        toast(error.message);
+        saveBtn.disabled = false;
+        saveBtn.textContent = '💾 Kinoni qo‘shish';
+      }
+    }
+
+    const form = el('form', { class: 'admin-form', novalidate: '' }, [
+      el('h2', { text: '🛠 Yangi kino qo‘shish' }),
+      field('Kino nomi *', title),
+      field('Video havolasi *', el('div', { class: 'row' }, [videoUrl, checkBtn]), 'mp4 yoki m3u8 to‘g‘ridan-to‘g‘ri havola'),
+      checkResult,
+      field('Poster', el('div', { class: 'row' }, [posterUrl, uploadBtn, posterFile])),
+      posterPreview,
+      el('div', { class: 'grid3' }, [field('Yil', year), field('Reyting', rating), field('Sifat', quality)]),
+      field('Janrlar', genreBox),
+      el('div', { class: 'row' }, [newGenre, addGenreBtn]),
+      field('Tavsif', description),
+      el('div', { class: 'actions' }, [saveBtn])
+    ]);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      submit(false);
+    });
+
+    detailEl.replaceChildren(form);
+    openSheet();
+    setTimeout(() => title.focus(), 250);
   }
 
   // ---------- pleyer ----------
@@ -524,6 +760,17 @@
     const startCode = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param)
       || new URLSearchParams(location.search).get('code');
     if (startCode) openMovie(startCode);
+
+    // Admin tekshiruvi (server Telegram imzosi orqali tasdiqlaydi)
+    $('admin').addEventListener('click', () => { haptic(); openAdmin(); });
+    if (inTelegram) {
+      try {
+        const { admin } = await api('/api/admin/me');
+        state.isAdmin = admin;
+        $('admin').hidden = !admin;
+        if (admin && new URLSearchParams(location.search).get('admin') === '1' && !startCode) openAdmin();
+      } catch {}
+    }
   }
 
   init();

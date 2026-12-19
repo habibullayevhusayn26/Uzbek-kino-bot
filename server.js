@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
+const { createAdmin, UPLOADS_DIR, QUALITIES } = require('./admin');
 
 const WEBAPP_DIR = path.join(__dirname, 'webapp');
 // Brauzerga beriladigan tashqi kutubxonalar (node_modules dan)
@@ -45,6 +46,8 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.json': 'application/json; charset=utf-8'
 };
@@ -104,9 +107,14 @@ function serveStatic(req, res, pathname) {
       res.end(data);
     });
   }
-  const relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
-  const filePath = path.resolve(WEBAPP_DIR, relative);
-  if (!filePath.startsWith(WEBAPP_DIR + path.sep)) {
+  let baseDir = WEBAPP_DIR;
+  let relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  if (pathname.startsWith('/uploads/')) {
+    baseDir = UPLOADS_DIR;
+    relative = decodeURIComponent(pathname.slice('/uploads/'.length));
+  }
+  const filePath = path.resolve(baseDir, relative);
+  if (!filePath.startsWith(baseDir + path.sep)) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
@@ -124,7 +132,10 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-function startServer({ movies, favorites, saveFavorites, findByCode, normalizeText, getGenres, sendMovieTo, telegram, botToken, port }) {
+function startServer({
+  movies, favorites, saveFavorites, findByCode, normalizeText, getGenres, sendMovieTo, telegram, botToken, port,
+  adminIds = new Set(), saveMovies = async () => {}
+}) {
   const toListItem = (movie) => ({
     code: movie.code,
     title: movie.title,
@@ -261,18 +272,35 @@ function startServer({ movies, favorites, saveFavorites, findByCode, normalizeTe
   }
 
   // Qidiruv va saralash uchun oldindan hisoblangan maydonlar
-  const indexed = movies.map((movie) => ({
+  const indexMovie = (movie) => ({
     movie,
     title: normalizeText(movie.title),
     genres: String(movie.genre || '').split(',').map((g) => g.trim().toLocaleLowerCase('uz')).filter(Boolean),
     created: String(movie.createdTime || '')
-  }));
+  });
+  let indexed = movies.map(indexMovie);
+  let genres = getGenres();
+  // Admin kino qo'shsa/o'chirsa — qidiruv indeksini va janrlarni yangilaymiz
+  function reindex() {
+    indexed = movies.map(indexMovie);
+    genres = getGenres();
+  }
   const sorters = {
     new: (a, b) => b.created.localeCompare(a.created),
     rating: (a, b) => (Number(b.movie.rating) || 0) - (Number(a.movie.rating) || 0),
     year: (a, b) => (Number(b.movie.year) || 0) - (Number(a.movie.year) || 0)
   };
-  const genres = getGenres();
+
+  const admin = createAdmin({
+    movies,
+    adminIds,
+    saveMovies,
+    reindex,
+    findByCode,
+    probe,
+    forgetResolved: (code) => resolveCache.delete(code),
+    toDetail
+  });
 
   function authUser(req) {
     return verifyInitData(req.headers['x-telegram-init-data'], botToken);
@@ -282,7 +310,7 @@ function startServer({ movies, favorites, saveFavorites, findByCode, normalizeTe
     const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
 
     if (req.method === 'GET' && parts[1] === 'meta') {
-      return sendJson(res, 200, { total: movies.length, genres });
+      return sendJson(res, 200, { total: movies.length, genres, qualities: QUALITIES });
     }
 
     if (req.method === 'GET' && parts[1] === 'movies' && parts.length === 2) {
@@ -333,6 +361,8 @@ function startServer({ movies, favorites, saveFavorites, findByCode, normalizeTe
     const user = authUser(req);
     if (!user) return sendJson(res, 401, { error: 'Telegram orqali oching' });
     const userId = String(user.id);
+
+    if (await admin.handle(req, res, parts, user, sendJson)) return;
 
     if (req.method === 'GET' && parts[1] === 'favorites') {
       const codes = favorites[userId] || [];

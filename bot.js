@@ -36,6 +36,27 @@ function saveFavorites() {
   fs.writeFileSync(favoritesPath, JSON.stringify(favorites, null, 2));
 }
 
+// Adminlar: .env dagi ADMIN_IDS=123,456 (Telegram user ID)
+const adminIds = new Set(
+  String(process.env.ADMIN_IDS || '').split(/[,\s]+/).map((id) => id.trim()).filter((id) => /^\d+$/.test(id))
+);
+const isAdmin = (userId) => adminIds.has(String(userId));
+if (!adminIds.size) console.warn('ADMIN_IDS bo‘sh — admin panel hech kimga ochilmaydi.');
+
+// movies.json ni xavfsiz saqlash: avval vaqtinchalik faylga, keyin almashtirish.
+// Bir vaqtda kelgan saqlashlar navbat bilan bajariladi.
+let saveQueue = Promise.resolve();
+function saveMovies() {
+  saveQueue = saveQueue.catch(() => {}).then(async () => {
+    const data = movies.map(({ _localIndex, ...movie }) => movie);
+    const json = JSON.stringify(data, null, 2).replace(/\n/g, '\r\n');
+    const tmp = `${moviesPath}.tmp`;
+    await fs.promises.writeFile(tmp, json);
+    await fs.promises.rename(tmp, moviesPath);
+  });
+  return saveQueue;
+}
+
 function escapeHtml(value) {
   return String(value || '')
     .replace(/&/g, '&amp;')
@@ -51,14 +72,16 @@ function normalizeText(value) {
     .trim();
 }
 
-function mainKeyboard() {
+function mainKeyboard(userId) {
   const rows = [];
   if (webAppEnabled) rows.push([Markup.button.webApp('🎬 Mini App', WEBAPP_URL)]);
+  const bottom = ['⭐ Sevimlilar'];
+  if (webAppEnabled && isAdmin(userId)) bottom.push(Markup.button.webApp('🛠 Admin panel', `${WEBAPP_URL}/?admin=1`));
   return Markup.keyboard([
     ...rows,
     ['🔎 Kino qidirish', '🎲 Tasodifiy kino'],
     ['🆕 Yangi kinolar', '🎭 Janrlar'],
-    ['⭐ Sevimlilar']
+    bottom
   ]).resize();
 }
 
@@ -161,9 +184,20 @@ const pendingSearch = new Map();
 bot.start(async (ctx) => {
   await ctx.reply(
     `Assalomu alaykum! ${movies.length.toLocaleString('uz')} ta kino bazasi bilan ishlayman.`,
-    mainKeyboard()
+    mainKeyboard(ctx.from.id)
   );
 });
+
+bot.command('admin', async (ctx) => {
+  if (!isAdmin(ctx.from.id)) return ctx.reply(`Siz admin emassiz. Sizning ID: ${ctx.from.id}`);
+  if (!webAppEnabled) return ctx.reply('Admin panel Mini App ichida. Avval .env ga WEBAPP_URL=https://... yozing.');
+  await ctx.reply(
+    `🛠 Admin panel\nBazada: ${movies.length.toLocaleString('uz')} ta kino`,
+    Markup.inlineKeyboard([[Markup.button.webApp('🛠 Admin panelni ochish', `${WEBAPP_URL}/?admin=1`)]])
+  );
+});
+
+bot.command('id', (ctx) => ctx.reply(`Sizning Telegram ID: ${ctx.from.id}`));
 
 bot.hears('🔎 Kino qidirish', async (ctx) => {
   pendingSearch.set(ctx.chat.id, true);
@@ -268,7 +302,9 @@ const server = startServer({
   sendMovieTo,
   telegram: bot.telegram,
   botToken: token,
-  port: PORT
+  port: PORT,
+  adminIds,
+  saveMovies
 });
 
 if (webAppEnabled) {

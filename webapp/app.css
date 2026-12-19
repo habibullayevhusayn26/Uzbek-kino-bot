@@ -205,6 +205,51 @@ main { padding: 8px 12px calc(24px + env(safe-area-inset-bottom)); }
 .actions .primary { grid-column: 1 / -1; background: var(--accent); color: var(--accent-text); }
 .actions button:disabled { opacity: .5; }
 
+.actions .danger { background: color-mix(in srgb, #e5484d 18%, var(--bg2)); color: #e5484d; }
+
+/* Admin forma */
+.admin-form h2 { margin: 0 0 12px; font-size: 19px; }
+.field { display: block; margin-bottom: 12px; }
+.field > span { display: block; font-size: 13px; color: var(--hint); margin-bottom: 4px; }
+.field small, .admin-form .check { display: block; font-size: 12px; color: var(--hint); margin-top: 4px; }
+.admin-form .check { margin: -6px 0 10px; }
+.admin-form .check:empty { display: none; }
+.admin-form .check.ok { color: #30a46c; }
+.admin-form .check.bad { color: #e5484d; }
+.admin-form input, .admin-form select, .admin-form textarea {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--hint) 25%, transparent);
+  border-radius: 10px;
+  background: var(--bg2);
+  color: var(--text);
+  font: inherit;
+  padding: 10px 12px;
+  outline: none;
+}
+.admin-form input:focus, .admin-form select:focus, .admin-form textarea:focus { border-color: var(--accent); }
+.admin-form textarea { resize: vertical; }
+.admin-form .row { display: flex; gap: 6px; align-items: center; margin-bottom: 12px; }
+.admin-form .field .row { margin-bottom: 0; }
+.admin-form .mini {
+  flex: none;
+  border: 0;
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg2);
+  white-space: nowrap;
+}
+.admin-form .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.chips.wrap { flex-wrap: wrap; overflow: visible; margin-top: 0; }
+.poster-preview {
+  width: 90px;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 8px;
+  margin: -4px 0 12px;
+  background: var(--bg2);
+}
+
 .toast {
   position: fixed;
   left: 50%;

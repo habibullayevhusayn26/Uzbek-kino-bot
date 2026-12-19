@@ -90,7 +90,8 @@
     done: false,
     requestId: 0,
     favCodes: new Set(),
-    isAdmin: false
+    isAdmin: false,
+    ai: false // true — Gemini AI qidiruv rejimi
   };
 
   // ---------- yordamchilar ----------
@@ -162,8 +163,9 @@
     state.requestId++;
     state.loading = false;
     grid.replaceChildren(skeletons());
-    statusEl.textContent = '';
+    statusEl.textContent = state.ai && state.q ? '✨ AI qidirmoqda...' : '';
     countEl.textContent = '';
+    updateAiButton();
     load();
   }
 
@@ -181,6 +183,14 @@
         items = data.items.reverse();
         state.total = items.length;
         state.done = true;
+      } else if (state.ai && state.q) {
+        // Gemini AI qidiruv
+        const data = await api(`/api/ai-search?q=${encodeURIComponent(state.q)}`);
+        if (id !== state.requestId) return;
+        items = data.items;
+        state.total = data.total;
+        state.done = true;
+        state.aiInfo = data;
       } else {
         const params = new URLSearchParams({
           sort: state.tab,
@@ -194,14 +204,33 @@
         state.total = data.total;
         state.offset += items.length;
         state.done = state.offset >= data.total || !items.length;
+
+        // Oddiy qidiruv hech narsa topmasa — avtomatik AI qidiruvga o'tamiz
+        if (!data.total && state.q.length >= 3 && id === state.requestId) {
+          state.ai = true;
+          state.done = false;
+          state.loading = false;
+          statusEl.textContent = '✨ AI qidirmoqda...';
+          updateAiButton();
+          setTimeout(load, 0); // finally bloki tugagach
+          return;
+        }
       }
 
       if (id !== state.requestId) return;
       if (grid.querySelector('.skeleton')) grid.replaceChildren();
       grid.append(...items.map(card));
-      countEl.textContent = state.total ? `${state.total.toLocaleString('uz')} ta kino` : '';
+      const aiMode = state.ai && state.q && state.tab !== 'fav';
+      if (aiMode) {
+        const info = state.aiInfo || {};
+        countEl.textContent = info.aiError
+          ? `⚠️ ${info.aiError} — oddiy qidiruv natijalari: ${state.total} ta`
+          : `✨ AI natijalari: ${state.total} ta${info.note ? ' · ' + info.note : ''}`;
+      } else {
+        countEl.textContent = state.total ? `${state.total.toLocaleString('uz')} ta kino` : '';
+      }
       statusEl.textContent = !state.total
-        ? (state.tab === 'fav' ? 'Sevimlilar ro‘yxati bo‘sh' : 'Hech narsa topilmadi')
+        ? (state.tab === 'fav' ? 'Sevimlilar ro‘yxati bo‘sh' : aiMode ? 'Bazadan mos kino topilmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi')
         : '';
     } catch (error) {
       if (id !== state.requestId) return;
@@ -235,6 +264,7 @@
       const q = searchEl.value.trim();
       if (q === state.q) return;
       state.q = q;
+      state.ai = false;
       if (state.tab === 'fav') {
         state.tab = 'new';
         document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'new'));
@@ -243,9 +273,35 @@
       reset();
     }, 350);
   });
+  // Enter yoki ✨ — Gemini AI bilan qidirish
+  function runAiSearch() {
+    clearTimeout(searchTimer);
+    const q = searchEl.value.trim();
+    if (!q) return toast('Nimani qidirayotganingizni yozing');
+    haptic('medium');
+    state.q = q;
+    state.ai = true;
+    if (state.tab === 'fav') {
+      state.tab = 'new';
+      document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'new'));
+      $('genres').hidden = false;
+    }
+    searchEl.blur();
+    reset();
+  }
+  function updateAiButton() {
+    const btn = $('aiSearch');
+    btn.hidden = !searchEl.value.trim();
+    btn.classList.toggle('active', state.ai && Boolean(state.q));
+  }
+  searchEl.addEventListener('input', updateAiButton);
   searchEl.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') searchEl.blur();
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      runAiSearch();
+    }
   });
+  $('aiSearch').addEventListener('click', runAiSearch);
 
   async function loadGenres() {
     try {

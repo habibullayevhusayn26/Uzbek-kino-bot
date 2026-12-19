@@ -52,6 +52,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 .search input::placeholder { color: var(--hint); }
 .icon-btn { border: 0; background: none; font-size: 20px; padding: 6px; }
+.ai-btn {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #7c5cff, #3d8bfd);
+  color: #fff;
+}
+.ai-btn.active { box-shadow: 0 0 0 2px color-mix(in srgb, #7c5cff 40%, transparent); }
 
 .tabs, .chips {
   display: flex;

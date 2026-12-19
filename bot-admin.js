@@ -1,22 +1,29 @@
-// Botning o'zidagi admin panel: /admin menyu, kino qo'shish (bosqichma-bosqich), o'chirish, statistika.
-// Kino qo'shish/o'chirish Mini App admin paneli bilan bir xil funksiyalar orqali bajariladi (admin.js).
+// Botning o'zidagi admin panel: /admin menyu, kino qo'shish (bosqichma-bosqich), tahrirlash, o'chirish, statistika.
+// Kino qo'shish/tahrirlash/o'chirish Mini App admin paneli bilan bir xil funksiyalar orqali bajariladi (admin.js).
 const { Markup } = require('telegraf');
 
 const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const STEPS = ['title', 'video', 'poster', 'year', 'rating', 'genres', 'quality', 'description', 'confirm'];
 const TOTAL = STEPS.length - 1;
+// Bosqich nomi → admin.updateMovie maydoni
+const FIELD_KEY = { title: 'title', video: 'videoUrl', poster: 'poster', year: 'year', rating: 'rating', genres: 'genres', quality: 'quality', description: 'description' };
+const OPTIONAL = new Set(['poster', 'year', 'rating', 'genres', 'quality', 'description']);
 
 function registerAdminPanel(bot, deps) {
   const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities } = deps;
-  const sessions = new Map(); // userId -> { mode: 'add'|'delete', step, data }
+  // userId -> { mode: 'add'|'edit'|'delete'|'editpick', step, data, code }
+  const sessions = new Map();
 
-  const skipBtn = (step) => Markup.button.callback('⏭ O‘tkazib yuborish', `adm:skip:${step}`);
   const cancelBtn = Markup.button.callback('❌ Bekor qilish', 'adm:cancel');
+  const skipBtn = (session) => session.mode === 'edit'
+    ? Markup.button.callback('🧹 Bo‘sh qoldirish', `adm:skip:${session.step}`)
+    : Markup.button.callback('⏭ O‘tkazib yuborish', `adm:skip:${session.step}`);
 
   function menuKeyboard() {
     const rows = [
-      [Markup.button.callback('➕ Kino qo‘shish', 'adm:add'), Markup.button.callback('🗑 Kino o‘chirish', 'adm:del')],
-      [Markup.button.callback('📊 Statistika', 'adm:stats'), Markup.button.callback('🔄 Qayta yuklash', 'adm:reload')]
+      [Markup.button.callback('➕ Kino qo‘shish', 'adm:add'), Markup.button.callback('✏️ Kino tahrirlash', 'adm:editpick')],
+      [Markup.button.callback('🗑 Kino o‘chirish', 'adm:del'), Markup.button.callback('📊 Statistika', 'adm:stats')],
+      [Markup.button.callback('🔄 Qayta yuklash', 'adm:reload')]
     ];
     if (webApp.enabled) rows.push([Markup.button.webApp('🖥 Mini App admin panel', `${webApp.url}/?admin=1`)]);
     return Markup.inlineKeyboard(rows);
@@ -31,7 +38,7 @@ function registerAdminPanel(bot, deps) {
     );
   }
 
-  // ---------- kino qo'shish bosqichlari ----------
+  // ---------- kino qo'shish / tahrirlash bosqichlari ----------
   function genresKeyboard(selected) {
     const all = [...new Set([...getGenres(), ...selected])];
     const rows = [];
@@ -42,30 +49,50 @@ function registerAdminPanel(bot, deps) {
     return Markup.inlineKeyboard(rows);
   }
 
+  // Tahrirlashda maydonning hozirgi qiymatini ko'rsatish
+  function currentHint(session) {
+    if (session.mode !== 'edit') return '';
+    const movie = findByCode(session.code);
+    if (!movie) return '';
+    const e = getAdmin().editable(movie);
+    const value = {
+      title: e.title, video: e.videoUrl, poster: e.poster, year: e.year, rating: e.rating,
+      genres: e.genres.join(', '), quality: e.quality, description: e.description
+    }[session.step];
+    const text = value == null || value === '' ? '—' : String(value);
+    return `\n\nHozirgi: <code>${esc(text.length > 300 ? `${text.slice(0, 300)}…` : text)}</code>`;
+  }
+
   async function ask(ctx, session) {
-    const n = STEPS.indexOf(session.step) + 1;
-    const head = `<b>${n}/${TOTAL}</b> `;
+    const editing = session.mode === 'edit';
+    const head = editing ? '✏️ ' : `<b>${STEPS.indexOf(session.step) + 1}/${TOTAL}</b> `;
+    const hint = currentHint(session);
+    const optional = OPTIONAL.has(session.step) ? [[skipBtn(session)]] : [];
+    const reply = (text, keyboard) => ctx.reply(`${head}${text}${hint}`, { parse_mode: 'HTML', ...keyboard });
+
     switch (session.step) {
       case 'title':
-        return ctx.reply(`${head}🎬 Kino nomini yuboring:`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[cancelBtn]]) });
+        return reply(editing ? '🎬 Yangi nomni yuboring:' : '🎬 Kino nomini yuboring:', Markup.inlineKeyboard([[cancelBtn]]));
       case 'video':
-        return ctx.reply(`${head}🔗 Video havolasini yuboring (mp4 yoki m3u8, https://...):`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[cancelBtn]]) });
+        return reply('🔗 Video havolasini yuboring (mp4 yoki m3u8, https://...):', Markup.inlineKeyboard([[cancelBtn]]));
       case 'poster':
-        return ctx.reply(`${head}🖼 Poster: <b>rasm yuboring</b> yoki rasm havolasini yozing:`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[skipBtn('poster')], [cancelBtn]]) });
+        return reply('🖼 Poster: <b>rasm yuboring</b> yoki rasm havolasini yozing:', Markup.inlineKeyboard([...optional, [cancelBtn]]));
       case 'year':
-        return ctx.reply(`${head}📅 Chiqqan yili (masalan: 2024):`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[skipBtn('year')], [cancelBtn]]) });
+        return reply('📅 Chiqqan yili (masalan: 2024):', Markup.inlineKeyboard([...optional, [cancelBtn]]));
       case 'rating':
-        return ctx.reply(`${head}⭐ Reyting (0–10, masalan: 7.8):`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[skipBtn('rating')], [cancelBtn]]) });
+        return reply('⭐ Reyting (0–10, masalan: 7.8):', Markup.inlineKeyboard([...optional, [cancelBtn]]));
       case 'genres':
-        return ctx.reply(`${head}🎭 Janrlarni tanlang (yangi janr bo‘lsa — yozib yuboring):`, { parse_mode: 'HTML', ...genresKeyboard(session.data.genres) });
+        return reply('🎭 Janrlarni tanlang (yangi janr bo‘lsa — yozib yuboring):', genresKeyboard(session.data.genres));
       case 'quality': {
         const rows = [];
-        for (let i = 0; i < qualities.length; i += 3) rows.push(qualities.slice(i, i + 3).map((q) => Markup.button.callback(q, `adm:q:${q}`)));
-        rows.push([skipBtn('quality'), cancelBtn]);
-        return ctx.reply(`${head}📺 Sifatni tanlang:`, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+        for (let i = 0; i < qualities.length; i += 3) {
+          rows.push(qualities.slice(i, i + 3).map((q) => Markup.button.callback(`${editing && session.data.quality === q ? '✅ ' : ''}${q}`, `adm:q:${q}`)));
+        }
+        rows.push([skipBtn(session), cancelBtn]);
+        return reply('📺 Sifatni tanlang:', Markup.inlineKeyboard(rows));
       }
       case 'description':
-        return ctx.reply(`${head}📝 Qisqacha tavsif yozing:`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[skipBtn('description')], [cancelBtn]]) });
+        return reply('📝 Qisqacha tavsif yozing:', Markup.inlineKeyboard([...optional, [cancelBtn]]));
       case 'confirm':
         return showPreview(ctx, session);
       default:
@@ -97,11 +124,69 @@ function registerAdminPanel(bot, deps) {
     return ctx.reply(caption, { parse_mode: 'HTML', ...keyboard });
   }
 
-  function next(session) {
-    session.step = STEPS[STEPS.indexOf(session.step) + 1];
+  // ---------- tahrirlash kartasi ----------
+  function editKeyboard(code) {
+    const b = (text, field) => Markup.button.callback(text, `adm:ef:${field}:${code}`);
+    return Markup.inlineKeyboard([
+      [b('🎬 Nom', 'title'), b('🔗 Video', 'video')],
+      [b('🖼 Poster', 'poster'), b('📅 Yil', 'year')],
+      [b('⭐ Reyting', 'rating'), b('🎭 Janr', 'genres')],
+      [b('📺 Sifat', 'quality'), b('📝 Tavsif', 'description')],
+      [Markup.button.callback('👁 Ko‘rish', `adm:view:${code}`), Markup.button.callback('🗑 O‘chirish', `adm:delask:${code}`)],
+      [Markup.button.callback('⬅️ Admin menyu', 'adm:menu')]
+    ]);
   }
 
-  async function handleAddInput(ctx, session) {
+  async function showEditCard(ctx, code, note = '') {
+    const movie = findByCode(code);
+    if (!movie) return ctx.reply('Kino topilmadi.');
+    const e = getAdmin().editable(movie);
+    const lines = [
+      note,
+      `✏️ <b>Tahrirlash</b> — qaysi maydonni o‘zgartiramiz?`,
+      '',
+      `🎬 <b>${esc(e.title)}</b>`,
+      `🔑 Kod: <code>${esc(e.code)}</code>`,
+      `🔗 Video: ${e.videoUrl ? esc(e.videoUrl.length > 80 ? `${e.videoUrl.slice(0, 80)}…` : e.videoUrl) : '—'}`,
+      `🖼 Poster: ${e.poster ? 'bor' : '—'}`,
+      `📅 Yil: ${e.year || '—'}   ⭐ Reyting: ${e.rating ?? '—'}   📺 ${e.quality || '—'}`,
+      `🎭 Janr: ${esc(e.genres.join(', ')) || '—'}`,
+      `📝 ${e.description ? esc(e.description.length > 200 ? `${e.description.slice(0, 200)}…` : e.description) : '—'}`
+    ].filter((l, i) => i !== 0 || l);
+    return ctx.reply(lines.join('\n'), { parse_mode: 'HTML', disable_web_page_preview: true, ...editKeyboard(e.code) });
+  }
+
+  function startEditField(ctx, code, step) {
+    const movie = findByCode(code);
+    if (!movie || !FIELD_KEY[step]) return ctx.reply('Kino topilmadi.');
+    const e = getAdmin().editable(movie);
+    const session = { mode: 'edit', code: e.code, step, data: { genres: [...e.genres], quality: e.quality } };
+    sessions.set(ctx.from.id, session);
+    return ask(ctx, session);
+  }
+
+  async function commitEdit(ctx, session) {
+    const userId = ctx.from.id;
+    const key = FIELD_KEY[session.step];
+    const value = session.data[key];
+    sessions.delete(userId);
+    try {
+      const { movie, changed } = await getAdmin().updateMovie(session.code, { [key]: value }, userId, { force: true });
+      return showEditCard(ctx, movie.code, changed.length ? '✅ <b>Saqlandi</b>\n' : 'ℹ️ O‘zgarish yo‘q\n');
+    } catch (error) {
+      sessions.set(userId, session);
+      return ctx.reply(`❗ Saqlab bo‘lmadi: ${error.message}`);
+    }
+  }
+
+  // Qiymat qabul qilingandan keyin: qo'shishda — keyingi bosqich, tahrirlashda — saqlash
+  function advance(ctx, session) {
+    if (session.mode === 'edit') return commitEdit(ctx, session);
+    session.step = STEPS[STEPS.indexOf(session.step) + 1];
+    return ask(ctx, session);
+  }
+
+  async function handleStepInput(ctx, session) {
     const msg = ctx.message;
     const text = (msg.text || '').trim();
     const d = session.data;
@@ -122,7 +207,7 @@ function registerAdminPanel(bot, deps) {
           d.videoOk = false;
           return ctx.reply('⚠️ Bu havola hozir ochilmadi. Nima qilamiz?', Markup.inlineKeyboard([
             [Markup.button.callback('🔁 Boshqa havola yuboraman', 'adm:video:retry')],
-            [Markup.button.callback('➡️ Baribir davom etish', 'adm:video:force')],
+            [Markup.button.callback('➡️ Baribir saqlash', 'adm:video:force')],
             [cancelBtn]
           ]));
         }
@@ -147,7 +232,7 @@ function registerAdminPanel(bot, deps) {
             d.posterFileId = fileId;
           } catch (error) {
             await ctx.telegram.deleteMessage(ctx.chat.id, wait.message_id).catch(() => {});
-            return ctx.reply(`❗ Posterni saqlab bo‘lmadi: ${error.message}. Boshqa rasm yuboring yoki o‘tkazib yuboring.`);
+            return ctx.reply(`❗ Posterni saqlab bo‘lmadi: ${error.message}. Boshqa rasm yuboring.`);
           }
           await ctx.telegram.deleteMessage(ctx.chat.id, wait.message_id).catch(() => {});
         } else if (/^https?:\/\/\S+$/i.test(text)) {
@@ -168,7 +253,7 @@ function registerAdminPanel(bot, deps) {
 
       case 'rating': {
         const rating = Number(text.replace(',', '.'));
-        if (!Number.isFinite(rating) || rating < 0 || rating > 10) return ctx.reply('❗ Reyting 0 dan 10 gacha bo‘lsin:');
+        if (!text || !Number.isFinite(rating) || rating < 0 || rating > 10) return ctx.reply('❗ Reyting 0 dan 10 gacha bo‘lsin:');
         d.rating = Math.round(rating * 10) / 10;
         break;
       }
@@ -191,19 +276,22 @@ function registerAdminPanel(bot, deps) {
       default:
         return ctx.reply('Tugmalardan birini bosing.');
     }
-    next(session);
-    return ask(ctx, session);
+    return advance(ctx, session);
   }
 
-  // ---------- o'chirish ----------
-  async function handleDeleteInput(ctx) {
+  // ---------- kino tanlash (o'chirish yoki tahrirlash uchun) ----------
+  async function handleFindInput(ctx, session) {
     const text = (ctx.message.text || '').trim();
     if (!text) return ctx.reply('Kino kodi yoki nomini yozing.');
     const exact = findByCode(text);
     const found = exact ? [exact] : search.search(text, { limit: 6 }).map((r) => r.movie);
     if (!found.length) return ctx.reply('Hech narsa topilmadi. Boshqacha yozib ko‘ring:');
-    return ctx.reply('Qaysi kinoni o‘chiramiz?', Markup.inlineKeyboard([
-      ...found.map((m) => [Markup.button.callback(`🗑 ${m.title.slice(0, 40)}${m.year ? ` (${m.year})` : ''}`, `adm:delask:${m.code}`)]),
+    const editing = session.mode === 'editpick';
+    return ctx.reply(editing ? 'Qaysi kinoni tahrirlaymiz?' : 'Qaysi kinoni o‘chiramiz?', Markup.inlineKeyboard([
+      ...found.map((m) => [Markup.button.callback(
+        `${editing ? '✏️' : '🗑'} ${m.title.slice(0, 40)}${m.year ? ` (${m.year})` : ''}`,
+        `adm:${editing ? 'edit' : 'delask'}:${m.code}`
+      )]),
       [cancelBtn]
     ]));
   }
@@ -226,6 +314,16 @@ function registerAdminPanel(bot, deps) {
     sessions.delete(ctx.from.id);
     await ctx.reply('Bekor qilindi.');
   }));
+  // /edit KOD — kinoni darhol tahrirlash
+  bot.command('edit', adminOnly(async (ctx) => {
+    const code = (ctx.message.text.split(/\s+/)[1] || '').trim();
+    if (!code) {
+      sessions.set(ctx.from.id, { mode: 'editpick' });
+      return ctx.reply('✏️ Tahrirlanadigan kino kodi yoki nomini yozing:', Markup.inlineKeyboard([[cancelBtn]]));
+    }
+    sessions.delete(ctx.from.id);
+    return showEditCard(ctx, code);
+  }));
 
   bot.action(/^adm:(.+)$/, adminOnly(async (ctx) => {
     const [action, arg] = [ctx.match[1].split(':')[0], ctx.match[1].split(':').slice(1).join(':')];
@@ -234,6 +332,8 @@ function registerAdminPanel(bot, deps) {
     await ctx.answerCbQuery().catch(() => {});
 
     switch (action) {
+      case 'menu':
+        return showMenu(ctx);
       case 'add': {
         const s = { mode: 'add', step: 'title', data: { genres: [], rating: null, year: null, quality: '', description: '', poster: '' } };
         sessions.set(userId, s);
@@ -242,6 +342,18 @@ function registerAdminPanel(bot, deps) {
       case 'del':
         sessions.set(userId, { mode: 'delete' });
         return ctx.reply('🗑 O‘chiriladigan kino kodi yoki nomini yozing:', Markup.inlineKeyboard([[cancelBtn]]));
+      case 'editpick':
+        sessions.set(userId, { mode: 'editpick' });
+        return ctx.reply('✏️ Tahrirlanadigan kino kodi yoki nomini yozing:', Markup.inlineKeyboard([[cancelBtn]]));
+      case 'edit':
+        sessions.delete(userId);
+        return showEditCard(ctx, arg);
+      case 'ef': {
+        const [field, code] = [arg.split(':')[0], arg.split(':').slice(1).join(':')];
+        return startEditField(ctx, code, field);
+      }
+      case 'view':
+        return sendMovie(ctx, findByCode(arg));
       case 'stats': {
         const s = await storage.stats();
         const a = deps.aliasWorker ? deps.aliasWorker.stats() : null; // ishga tushgandan keyin paydo bo'ladi
@@ -260,17 +372,23 @@ function registerAdminPanel(bot, deps) {
       }
       case 'cancel':
         sessions.delete(userId);
+        // Tahrirlashdan chiqilsa — kino kartasiga qaytamiz
+        if (session && session.mode === 'edit') return showEditCard(ctx, session.code, '❌ Bekor qilindi\n');
         return ctx.reply('❌ Bekor qilindi.', menuKeyboard());
 
-      case 'skip':
-        if (!session || session.mode !== 'add' || session.step !== arg) return null;
-        next(session);
-        return ask(ctx, session);
+      case 'skip': {
+        if (!session || !['add', 'edit'].includes(session.mode) || session.step !== arg) return null;
+        if (session.mode === 'edit') {
+          // Tahrirlashda "bo'sh qoldirish" — maydonni tozalaydi
+          const key = FIELD_KEY[session.step];
+          session.data[key] = key === 'genres' ? [] : key === 'year' || key === 'rating' ? null : '';
+        }
+        return advance(ctx, session);
+      }
       case 'video':
         if (!session || session.step !== 'video') return null;
         if (arg === 'retry') return ctx.reply('🔗 Yangi havolani yuboring:');
-        next(session);
-        return ask(ctx, session);
+        return advance(ctx, session);
       case 'g': {
         if (!session || session.step !== 'genres') return null;
         const all = [...new Set([...getGenres(), ...session.data.genres])];
@@ -283,15 +401,13 @@ function registerAdminPanel(bot, deps) {
       }
       case 'gdone':
         if (!session || session.step !== 'genres') return null;
-        next(session);
-        return ask(ctx, session);
+        return advance(ctx, session);
       case 'q':
         if (!session || session.step !== 'quality') return null;
         session.data.quality = arg;
-        next(session);
-        return ask(ctx, session);
+        return advance(ctx, session);
       case 'save': {
-        if (!session || session.step !== 'confirm') return ctx.reply('Bu so‘rov eskirgan. /admin');
+        if (!session || session.mode !== 'add' || session.step !== 'confirm') return ctx.reply('Bu so‘rov eskirgan. /admin');
         sessions.delete(userId); // ikki marta bosilsa ikki kino bo'lmasin
         const d = session.data;
         try {
@@ -334,8 +450,8 @@ function registerAdminPanel(bot, deps) {
     if (!session || !isAdmin(ctx.from.id)) return next2();
     const text = ctx.message.text || '';
     if (text.startsWith('/')) return next2(); // buyruqlar (masalan /cancel) o'z joyida
-    if (session.mode === 'add') return handleAddInput(ctx, session);
-    if (session.mode === 'delete') return handleDeleteInput(ctx);
+    if (session.mode === 'add' || session.mode === 'edit') return handleStepInput(ctx, session);
+    if (session.mode === 'delete' || session.mode === 'editpick') return handleFindInput(ctx, session);
     return next2();
   });
 }

@@ -47,7 +47,7 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
     }
   }
 
-  function validate(body) {
+  function validate(body, { requireVideo = true } = {}) {
     const errors = [];
     const title = clean(body.title, 200);
     const videoUrl = clean(body.videoUrl, 2000);
@@ -63,7 +63,7 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
       .join(', ');
 
     if (!title) errors.push('Kino nomini kiriting');
-    if (!isHttpUrl(videoUrl)) errors.push('Video havolasi http(s):// bilan boshlanishi kerak');
+    if (requireVideo && !isHttpUrl(videoUrl)) errors.push('Video havolasi http(s):// bilan boshlanishi kerak');
     if (poster && !isHttpUrl(poster) && !isLocalPoster(poster)) errors.push('Poster havolasi noto‘g‘ri');
     if (year !== null && (!Number.isInteger(year) || year < 1900 || year > 2100)) errors.push('Yil 1900–2100 oralig‘ida bo‘lsin');
     if (rating !== null && (!Number.isFinite(rating) || rating < 0 || rating > 10)) errors.push('Reyting 0–10 oralig‘ida bo‘lsin');
@@ -175,6 +175,87 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
     return movie;
   }
 
+  // Tahrirlanadigan maydonlarning hozirgi qiymatlari (forma va bot uchun)
+  function editable(movie) {
+    return {
+      code: movie.code,
+      // validate() bilan bir xil ko'rinishda — o'zgarmagan maydon "o'zgardi" deb hisoblanmasin
+      title: clean(movie.title, 200),
+      videoUrl: clean(movie.videoUrl || movie.streamUrl || movie.cdnUrl, 2000),
+      poster: clean(movie.poster || movie.posterImage || movie.thumbnail, 2000),
+      year: movie.year ? Number(movie.year) || null : null,
+      rating: movie.rating === '' || movie.rating == null || !Number.isFinite(Number(movie.rating))
+        ? null : Math.round(Number(movie.rating) * 10) / 10,
+      quality: clean(movie.quality, 10).toUpperCase(),
+      genres: String(movie.genre || '').split(',').map((g) => clean(g, 40)).filter(Boolean)
+        .filter((g, i, all) => all.findIndex((x) => x.toLowerCase() === g.toLowerCase()) === i).slice(0, 6),
+      description: String(movie.description ?? '').trim().slice(0, 4000)
+    };
+  }
+
+  const EDITABLE = ['title', 'videoUrl', 'poster', 'year', 'rating', 'quality', 'genres', 'genre', 'description'];
+
+  /**
+   * Kinoni tahrirlash: patch'da faqat o'zgartiriladigan maydonlar bo'lishi mumkin.
+   * Video havolasi o'zgarsa va force=false bo'lsa — oldin tekshiriladi (422 + needConfirm).
+   * Qaytaradi: { movie, changed: [maydonlar] }
+   */
+  async function updateMovie(code, patch, userId, { force = false } = {}) {
+    const movie = findByCode(code);
+    if (!movie) throw userError('Kino topilmadi', 404);
+    const current = editable(movie);
+    const input = {};
+    for (const key of EDITABLE) if (patch[key] !== undefined) input[key] = patch[key];
+    if (input.genre !== undefined && input.genres === undefined) input.genres = String(input.genre).split(',');
+    delete input.genre;
+
+    const merged = { ...current, ...input };
+    const videoChanged = input.videoUrl !== undefined && clean(input.videoUrl, 2000) !== current.videoUrl;
+    // Eski kinolarda poster boshqa formatda bo'lishi mumkin — o'zgarmagan bo'lsa tekshirmaymiz
+    const posterChanged = input.poster !== undefined && clean(input.poster, 2000) !== current.poster;
+    if (!posterChanged) merged.poster = '';
+    const { errors, data } = validate(merged, { requireVideo: videoChanged });
+    if (!posterChanged) data.poster = current.poster;
+    if (errors.length) throw userError(errors.join('\n'));
+    if (videoChanged && !force && !(await probe(data.videoUrl, ''))) {
+      throw userError('Video havolasi ochilmadi', 422, { needConfirm: true });
+    }
+
+    const fields = {};
+    const changed = [];
+    if (data.title !== current.title) { fields.title = data.title; fields.aliases = null; changed.push('title'); }
+    if (data.description !== current.description) { fields.description = data.description; changed.push('description'); }
+    if ((data.year || null) !== (current.year || null)) { fields.year = data.year; changed.push('year'); }
+    if (data.rating !== current.rating) { fields.rating = data.rating; changed.push('rating'); }
+    if (data.quality !== current.quality) { fields.quality = data.quality; changed.push('quality'); }
+    if (data.genre !== current.genres.join(', ')) { fields.genre = data.genre; changed.push('genres'); }
+    if (posterChanged) {
+      Object.assign(fields, { poster: data.poster, posterImage: data.poster, thumbnail: data.poster });
+      changed.push('poster');
+    }
+    if (videoChanged) {
+      Object.assign(fields, {
+        streamUrl: data.videoUrl,
+        videoUrl: data.videoUrl,
+        cdnUrl: data.videoUrl,
+        altUrls: [],
+        needsReferer: false,
+        sourceUrl: '',
+        mimeType: /\.m3u8(\?|$)/i.test(data.videoUrl) ? 'application/vnd.apple.mpegurl' : 'video/mp4'
+      });
+      changed.push('videoUrl');
+    }
+    if (!changed.length) return { movie, changed };
+
+    Object.assign(fields, { hasCustomMetadata: true, modifiedTime: new Date().toISOString(), editedBy: userId });
+    await movieStore.update(movie, fields); // avval bazaga, keyin xotiraga
+    if (videoChanged) forgetResolved(movie.code);
+    reindex();
+    console.log(`Admin ${userId} kinoni tahrirladi: ${movie.title} (${movie.code}) — ${changed.join(', ')}`);
+    if (fields.aliases === null && onMovieAdded) onMovieAdded(movie); // yangi nom uchun muqobil nomlar
+    return { movie, changed };
+  }
+
   // ---------- Mini App HTTP API ----------
   // true qaytarsa — so'rov shu yerda javob berildi
   async function handle(req, res, parts, user, sendJson) {
@@ -209,6 +290,20 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
         return true;
       }
 
+      if (req.method === 'GET' && parts[2] === 'movies' && parts[3]) {
+        const movie = findByCode(decodeURIComponent(parts[3]));
+        if (!movie) throw userError('Kino topilmadi', 404);
+        sendJson(res, 200, editable(movie));
+        return true;
+      }
+
+      if (req.method === 'PATCH' && parts[2] === 'movies' && parts[3]) {
+        const body = await readJson(req);
+        const { movie, changed } = await updateMovie(decodeURIComponent(parts[3]), body, user.id, { force: Boolean(body.force) });
+        sendJson(res, 200, { ...toDetail(movie), changed });
+        return true;
+      }
+
       if (req.method === 'DELETE' && parts[2] === 'movies' && parts[3]) {
         await deleteMovie(decodeURIComponent(parts[3]), user.id);
         sendJson(res, 200, { ok: true });
@@ -227,7 +322,7 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
     return true;
   }
 
-  return { handle, isAdmin, createMovie, deleteMovie, checkVideo, savePosterBuffer, QUALITIES };
+  return { handle, isAdmin, createMovie, updateMovie, editable, deleteMovie, checkVideo, savePosterBuffer, QUALITIES };
 }
 
 module.exports = { createAdmin, QUALITIES };

@@ -115,7 +115,7 @@ function movieCaption(movie) {
   return parts.join('\n');
 }
 
-function movieKeyboard(movie) {
+function movieKeyboard(movie, { admin = false } = {}) {
   const url = candidateUrls(movie)[0];
   const rows = [];
   if (webAppEnabled) {
@@ -125,6 +125,12 @@ function movieKeyboard(movie) {
   if (url) buttons.push(Markup.button.url('🔗 Havola', url));
   buttons.push(Markup.button.callback('⭐ Sevimli', `fav:${movie.code}`));
   rows.push(buttons);
+  if (admin) {
+    rows.push([
+      Markup.button.callback('✏️ Tahrirlash', `adm:edit:${movie.code}`),
+      Markup.button.callback('🗑 O‘chirish', `adm:delask:${movie.code}`)
+    ]);
+  }
   return Markup.inlineKeyboard(rows);
 }
 
@@ -155,12 +161,13 @@ function listKeyboard(items, page, prefix, totalPages) {
 // ctx bo'lmagan joydan ham (Mini App API) kino yuborish uchun
 function sendMovieTo(telegram, chatId, movie) {
   const url = candidateUrls(movie)[0];
-  const textOptions = { parse_mode: 'HTML', ...movieKeyboard(movie) };
+  const keyboard = movieKeyboard(movie, { admin: isAdmin(chatId) }); // shaxsiy chatda chatId = foydalanuvchi ID
+  const textOptions = { parse_mode: 'HTML', ...keyboard };
   if (url) {
     return telegram.sendVideo(chatId, url, {
       caption: movieCaption(movie),
       parse_mode: 'HTML',
-      reply_markup: movieKeyboard(movie).reply_markup
+      reply_markup: keyboard.reply_markup
     }).catch(() => telegram.sendMessage(chatId, movieCaption(movie), textOptions));
   }
   return telegram.sendMessage(chatId, movieCaption(movie), textOptions);
@@ -353,6 +360,10 @@ const movieStore = {
     const index = movies.indexOf(movie);
     if (index >= 0) movies.splice(index, 1);
     codeIndex.delete(movie.code);
+  },
+  async update(movie, fields) {
+    await storage.updateMovie(movie.code, fields);
+    Object.assign(movie, fields);
   }
 };
 

@@ -452,7 +452,11 @@
         ])
       ]),
       player,
-      el('div', { class: 'actions' }, [playBtn, favBtn, sendBtn, state.isAdmin ? deleteButton(movie) : null]),
+      el('div', { class: 'actions' }, [
+        playBtn, favBtn, sendBtn,
+        state.isAdmin ? el('button', { text: '✏️ Tahrirlash', onclick: () => { haptic(); openAdmin(movie); } }) : null,
+        state.isAdmin ? deleteButton(movie) : null
+      ]),
       movie.description ? el('p', { class: 'desc', text: movie.description.replace(/\s+/g, ' ') }) : null
     );
 
@@ -523,11 +527,22 @@
     return canvas.toDataURL('image/jpeg', 0.85);
   }
 
-  async function openAdmin() {
+  // editMovie berilsa — shu kinoni tahrirlash, aks holda yangi kino qo'shish
+  async function openAdmin(editMovie = null) {
     if (!state.isAdmin) return toast('Siz admin emassiz');
     destroyPlayer();
     let meta = { genres: [], qualities: ['360P', '480P', '720P', '1080P', '2160P', 'HD'] };
-    try { meta = await api('/api/meta'); } catch {}
+    let orig = null; // tahrirlanayotgan kinoning hozirgi qiymatlari
+    try {
+      [meta, orig] = await Promise.all([
+        api('/api/meta').catch(() => meta),
+        editMovie ? api(`/api/admin/movies/${encodeURIComponent(editMovie.code)}`) : null
+      ]);
+    } catch (error) {
+      return toast(error.message);
+    }
+    const editing = Boolean(orig);
+    const saveText = editing ? '💾 Saqlash' : '💾 Kinoni qo‘shish';
 
     const field = (label, input, hint) => el('label', { class: 'field' }, [
       el('span', { text: label }), input, hint ? el('small', { text: hint }) : null
@@ -596,7 +611,7 @@
     ]);
     quality.value = '1080P';
 
-    const selectedGenres = new Set();
+    const selectedGenres = new Set(editing ? orig.genres : []);
     const genreBox = el('div', { class: 'chips wrap' });
     const renderGenres = (list) => {
       genreBox.replaceChildren(...list.map((g) => el('button', {
@@ -610,6 +625,7 @@
       })));
     };
     const allGenres = [...meta.genres];
+    for (const g of selectedGenres) if (!allGenres.includes(g)) allGenres.push(g);
     renderGenres(allGenres);
     const newGenre = el('input', { type: 'text', maxlength: '40', placeholder: 'Yangi janr qo‘shish' });
     const addGenreBtn = el('button', {
@@ -628,7 +644,20 @@
 
     const description = el('textarea', { rows: '4', maxlength: '4000', placeholder: 'Kino haqida qisqacha' });
 
-    const saveBtn = el('button', { type: 'submit', class: 'primary', text: '💾 Kinoni qo‘shish' });
+    const saveBtn = el('button', { type: 'submit', class: 'primary', text: saveText });
+
+    // Tahrirlash: hozirgi qiymatlarni formaga joylash
+    if (editing) {
+      title.value = orig.title;
+      videoUrl.value = orig.videoUrl;
+      posterUrl.value = orig.poster;
+      showPreview();
+      year.value = orig.year ?? '';
+      rating.value = orig.rating ?? '';
+      if (orig.quality && !meta.qualities.includes(orig.quality)) quality.append(el('option', { value: orig.quality, text: orig.quality }));
+      quality.value = orig.quality || '';
+      description.value = orig.description;
+    }
 
     async function submit(force = false) {
       const payload = {
@@ -643,40 +672,48 @@
         force
       };
       if (!payload.title.trim()) return toast('Kino nomini kiriting');
-      if (!payload.videoUrl) return toast('Video havolasini kiriting');
+      // Eski kinolarda video havolasi bo'lmasligi mumkin — tahrirlashda bo'sh qoldirsa bo'ladi
+      if (!payload.videoUrl && !(editing && !orig.videoUrl)) return toast('Video havolasini kiriting');
+      const videoChanged = !editing || payload.videoUrl !== orig.videoUrl;
 
       saveBtn.disabled = true;
-      saveBtn.textContent = force ? '⏳ Saqlanmoqda...' : '⏳ Video tekshirilmoqda...';
+      saveBtn.textContent = force || !videoChanged ? '⏳ Saqlanmoqda...' : '⏳ Video tekshirilmoqda...';
       try {
-        const res = await fetch('/api/admin/movies', {
-          method: 'POST',
+        const res = await fetch(editing ? `/api/admin/movies/${encodeURIComponent(orig.code)}` : '/api/admin/movies', {
+          method: editing ? 'PATCH' : 'POST',
           headers: { 'X-Telegram-Init-Data': initData, 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
         const data = await res.json().catch(() => ({}));
         if (res.status === 422 && data.needConfirm) {
           saveBtn.disabled = false;
-          saveBtn.textContent = '💾 Kinoni qo‘shish';
+          saveBtn.textContent = saveText;
           if (await confirmDialog('Video havolasi hozir ochilmadi. Baribir saqlansinmi?')) return submit(true);
           return;
         }
         if (!res.ok) throw new Error(data.error || `Xato ${res.status}`);
 
         try { tg.HapticFeedback.notificationOccurred('success'); } catch {}
-        toast(`✅ Qo‘shildi. Kod: ${data.code}`);
-        state.tab = 'new';
-        document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'new'));
-        reset();
+        if (editing) {
+          toast(data.changed && data.changed.length ? '✅ Saqlandi' : 'O‘zgarish yo‘q');
+          if (data.changed && data.changed.length) reset(); // ro'yxatdagi karta ham yangilansin
+        } else {
+          toast(`✅ Qo‘shildi. Kod: ${data.code}`);
+          state.tab = 'new';
+          document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'new'));
+          reset();
+        }
         showDetail(data);
       } catch (error) {
         toast(error.message);
         saveBtn.disabled = false;
-        saveBtn.textContent = '💾 Kinoni qo‘shish';
+        saveBtn.textContent = saveText;
       }
     }
 
     const form = el('form', { class: 'admin-form', novalidate: '' }, [
-      el('h2', { text: '🛠 Yangi kino qo‘shish' }),
+      el('h2', { text: editing ? '✏️ Kinoni tahrirlash' : '🛠 Yangi kino qo‘shish' }),
+      editing ? el('div', { class: 'code' }, ['Kod: ', el('b', { text: orig.code })]) : null,
       field('Kino nomi *', title),
       field('Video havolasi *', el('div', { class: 'row' }, [videoUrl, checkBtn]), 'mp4 yoki m3u8 to‘g‘ridan-to‘g‘ri havola'),
       checkResult,
@@ -686,7 +723,10 @@
       field('Janrlar', genreBox),
       el('div', { class: 'row' }, [newGenre, addGenreBtn]),
       field('Tavsif', description),
-      el('div', { class: 'actions' }, [saveBtn])
+      el('div', { class: 'actions' }, [
+        saveBtn,
+        editing ? el('button', { type: 'button', text: '↩️ Orqaga', onclick: () => showDetail(editMovie) }) : null
+      ])
     ]);
     form.addEventListener('submit', (event) => {
       event.preventDefault();
@@ -695,14 +735,154 @@
 
     detailEl.replaceChildren(form);
     openSheet();
-    setTimeout(() => title.focus(), 250);
+    if (!editing) setTimeout(() => title.focus(), 250); // tahrirlashda klaviatura o'zi ochilmasin
   }
+
+  // ---------- video: to'liq ekran (telefon va kompyuter) ----------
+  // 1) Brauzer fullscreen (Android, kompyuter, iPad) + gorizontal holatga burish
+  // 2) iPhone: iOS'ning o'z pleyeri (webkitEnterFullscreen)
+  // 3) Zaxira: CSS orqali butun ekran; telefon tik turgan bo'lsa video 90° buriladi
+  const videoFs = (() => {
+    let wrap = null;     // joriy pleyer (.vwrap)
+    let mode = null;     // 'native' | 'ios' | 'pseudo' | null
+    let auto = false;    // telefon burilgani uchun avtomatik yoqilganmi
+    let tgFsByUs = false;
+    const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+    const video = () => (wrap ? wrap.querySelector('video') : null);
+    const landscapeVideo = () => {
+      const v = video();
+      return !v || !v.videoWidth || v.videoWidth >= v.videoHeight;
+    };
+    const deviceLandscape = () => (screen.orientation && screen.orientation.type
+      ? screen.orientation.type.startsWith('landscape')
+      : window.innerWidth > window.innerHeight);
+
+    function syncButton() {
+      if (!wrap) return;
+      const btn = wrap.querySelector('.fs-btn');
+      if (btn) {
+        btn.textContent = mode ? '✕' : '⛶';
+        btn.title = mode ? 'To‘liq ekrandan chiqish' : 'To‘liq ekran';
+        btn.setAttribute('aria-label', btn.title);
+      }
+    }
+
+    function layout() {
+      if (mode !== 'pseudo' || !wrap) return;
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      const rotate = h > w && landscapeVideo(); // telefon tik — videoni yonboshga buramiz
+      wrap.classList.toggle('fs-rotated', rotate);
+      wrap.style.width = rotate ? `${h}px` : '';
+      wrap.style.height = rotate ? `${w}px` : '';
+    }
+
+    function cleanup() {
+      mode = null;
+      auto = false;
+      try { screen.orientation.unlock(); } catch {}
+      if (tgFsByUs) {
+        tgFsByUs = false;
+        try { tg.exitFullscreen(); } catch {}
+      }
+      if (wrap) {
+        wrap.classList.remove('fs-on', 'fs-pseudo', 'fs-rotated');
+        wrap.style.width = '';
+        wrap.style.height = '';
+      }
+      document.body.classList.remove('video-fs');
+      syncButton();
+    }
+
+    async function enter({ automatic = false } = {}) {
+      if (mode || !wrap) return;
+      const v = video();
+      auto = automatic;
+      const request = wrap.requestFullscreen || wrap.webkitRequestFullscreen;
+      if (!automatic && request) {
+        try {
+          await request.call(wrap, { navigationUI: 'hide' });
+          if (fsElement()) {
+            mode = 'native';
+            wrap.classList.add('fs-on');
+            if (landscapeVideo() && screen.orientation && screen.orientation.lock) {
+              screen.orientation.lock('landscape').catch(() => {});
+            }
+            return syncButton();
+          }
+        } catch {}
+      }
+      // iPhone: oddiy elementlarni fullscreen qilib bo'lmaydi — iOS pleyeri
+      const isIOS = (tg && tg.platform === 'ios') || /iP(hone|od|ad)/.test(navigator.userAgent);
+      if (!automatic && isIOS && v && v.webkitEnterFullscreen && v.readyState >= 1) {
+        try {
+          v.webkitEnterFullscreen();
+          mode = 'ios';
+          v.addEventListener('webkitendfullscreen', cleanup, { once: true });
+          return syncButton();
+        } catch {}
+      }
+      mode = 'pseudo';
+      wrap.classList.add('fs-on', 'fs-pseudo');
+      document.body.classList.add('video-fs');
+      // Telegram (Bot API 8.0): yuqoridagi panel ham yashirinsin
+      if (canFullscreen && !tg.isFullscreen) {
+        tgFsByUs = true;
+        try { tg.requestFullscreen(); } catch {}
+      }
+      layout();
+      syncButton();
+    }
+
+    function exit() {
+      if (!mode) return;
+      if (mode === 'native' && fsElement()) {
+        try {
+          const p = (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+          if (p && p.catch) p.catch(() => {});
+        } catch {}
+      }
+      if (mode === 'ios') {
+        try { video().webkitExitFullscreen(); } catch {}
+      }
+      cleanup();
+    }
+
+    const onFsChange = () => {
+      if (mode === 'native' && !fsElement()) cleanup(); // tizim tugmasi/Esc bilan chiqildi
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    window.addEventListener('resize', layout);
+
+    // Telefon yonboshga burilsa — video o'zi to'liq ekranga o'tadi, tik qilinsa — chiqadi
+    const onRotate = () => {
+      setTimeout(() => {
+        const v = video();
+        if (isDesktop || !v) return;
+        if (deviceLandscape() && !mode && !v.paused) enter({ automatic: true });
+        else if (!deviceLandscape() && mode === 'pseudo' && auto) exit();
+        layout();
+      }, 150);
+    };
+    if (screen.orientation && screen.orientation.addEventListener) screen.orientation.addEventListener('change', onRotate);
+    else window.addEventListener('orientationchange', onRotate);
+
+    return {
+      attach(node) { wrap = node; syncButton(); },
+      detach() { exit(); wrap = null; },
+      toggle() { if (mode) exit(); else enter(); },
+      exit,
+      get active() { return Boolean(mode); }
+    };
+  })();
 
   // ---------- pleyer ----------
   // Tartib: 1) to'g'ridan-to'g'ri manba  2) xato bo'lsa — server proxy orqali
   let activeHls = null;
 
   function destroyPlayer() {
+    videoFs.detach();
     keepAwake.off();
     if (activeHls) {
       activeHls.destroy();
@@ -741,7 +921,12 @@
     });
     const info = el('div', { class: 'err' });
     const audioBox = el('div', { class: 'chips audio' });
-    container.replaceChildren(video, audioBox, info);
+    const fsBtn = el('button', { type: 'button', class: 'fs-btn', text: '⛶', onclick: () => { haptic(); videoFs.toggle(); } });
+    const wrap = el('div', { class: 'vwrap' }, [video, fsBtn]);
+    container.replaceChildren(wrap, audioBox, info);
+    videoFs.attach(wrap);
+    // kompyuterda ikki marta bosish — to'liq ekran (telefonda bu oldinga/orqaga o'tkazish uchun band)
+    if (isDesktop || !('ontouchstart' in window)) video.addEventListener('dblclick', (event) => { event.preventDefault(); videoFs.toggle(); });
 
     const attempts = [source.direct, location.origin + source.proxy];
     let attempt = -1;
@@ -751,7 +936,7 @@
       container.replaceChildren(
         el('div', { class: 'err', text: 'Video ochilmadi. Internetni tekshirib, qayta urinib ko‘ring.' }),
         el('div', { class: 'actions' }, [
-          el('button', { class: 'primary', text: '🔄 Qayta urinish', onclick: () => { attempt = -1; container.replaceChildren(video, audioBox, info); next(); } })
+          el('button', { class: 'primary', text: '🔄 Qayta urinish', onclick: () => { attempt = -1; container.replaceChildren(wrap, audioBox, info); videoFs.attach(wrap); next(); } })
         ])
       );
     }
@@ -837,7 +1022,8 @@
   }
 
   backdrop.addEventListener('click', closeDetail);
-  if (tg) tg.BackButton.onClick(closeDetail);
+  // "Orqaga": avval to'liq ekrandan chiqadi, keyin oynani yopadi
+  if (tg) tg.BackButton.onClick(() => (videoFs.active ? videoFs.exit() : closeDetail()));
 
   // ---------- hero banner (kompyuterda) ----------
   const desktopMq = window.matchMedia('(min-width: 900px)');
@@ -886,7 +1072,8 @@
   async function init() {
     $('sheetClose').addEventListener('click', closeDetail);
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !sheet.hidden) closeDetail();
+      if (event.key === 'Escape' && videoFs.active) videoFs.exit();
+      else if (event.key === 'Escape' && !sheet.hidden) closeDetail();
       // "/" — qidiruvga o'tish (saytlardagidek)
       if (event.key === '/' && document.activeElement !== searchEl && sheet.hidden) {
         event.preventDefault();
@@ -927,18 +1114,24 @@
     // t.me/bot/app?startapp=KOD yoki ?code=KOD orqali to'g'ridan-to'g'ri kino ochish
     const startCode = (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param)
       || new URLSearchParams(location.search).get('code');
-    if (startCode) openMovie(startCode);
-
     // Admin tekshiruvi (server Telegram imzosi orqali tasdiqlaydi)
-    $('admin').addEventListener('click', () => { haptic(); openAdmin(); });
-    if (inTelegram) {
-      try {
-        const { admin } = await api('/api/admin/me');
-        state.isAdmin = admin;
+    const adminReady = inTelegram
+      ? api('/api/admin/me').then(({ admin }) => {
+        state.isAdmin = Boolean(admin);
         $('admin').hidden = !admin;
-        if (admin && new URLSearchParams(location.search).get('admin') === '1' && !startCode) openAdmin();
-      } catch {}
+        return state.isAdmin;
+      }).catch(() => false)
+      : Promise.resolve(false);
+    $('admin').addEventListener('click', () => { haptic(); openAdmin(); });
+
+    if (startCode) {
+      // kino oynasi admin tekshiruvidan keyin chiziladi — aks holda admin tugmalari chiqmay qoladi
+      Promise.all([api(`/api/movies/${encodeURIComponent(startCode)}`), adminReady])
+        .then(([movie]) => showDetail(movie))
+        .catch((error) => toast(error.message));
     }
+
+    if ((await adminReady) && new URLSearchParams(location.search).get('admin') === '1' && !startCode) openAdmin();
   }
 
   init();

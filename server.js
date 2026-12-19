@@ -145,7 +145,8 @@ function startServer({
   // Kino qo'shish/o'chirish: avval bazaga, keyin xotiraga (bot.js beradi)
   movieStore = {
     async add(movie) { movies.push(movie); },
-    async remove(movie) { const i = movies.indexOf(movie); if (i >= 0) movies.splice(i, 1); }
+    async remove(movie) { const i = movies.indexOf(movie); if (i >= 0) movies.splice(i, 1); },
+    async update(movie, fields) { Object.assign(movie, fields); }
   },
   search = createSearch(movies),
   aiSearch = createAiSearch({ search, gemini: null, getGenres, findByCode })

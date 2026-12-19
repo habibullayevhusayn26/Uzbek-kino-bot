@@ -199,6 +199,61 @@ main { padding: 8px 12px calc(24px + env(safe-area-inset-bottom)); }
   background: #000;
   aspect-ratio: 16 / 9;
 }
+/* Video va "to'liq ekran" tugmasi */
+.vwrap { position: relative; }
+.vwrap video { display: block; }
+.fs-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .55);
+  color: #fff;
+  font-size: 20px;
+  line-height: 40px;
+  padding: 0;
+  cursor: pointer;
+  opacity: .85;
+  transition: opacity .2s;
+}
+.fs-btn:hover, .fs-btn:focus-visible { opacity: 1; }
+
+/* To'liq ekran holati (brauzer fullscreen yoki CSS zaxira) */
+.vwrap.fs-on {
+  background: #000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.vwrap.fs-on video {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0 !important;
+  object-fit: contain;
+}
+.vwrap.fs-on .fs-btn {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+}
+.vwrap.fs-pseudo { position: fixed; inset: 0; z-index: 1000; }
+/* telefon tik turganda: video 90° burilib, ekranni yonboshiga to'ldiradi (o'lchami JS'da) */
+.vwrap.fs-pseudo.fs-rotated {
+  inset: auto;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) rotate(90deg);
+}
+.vwrap.fs-rotated .fs-btn { top: 12px; right: 12px; }
+/* ota elementdagi transform "position: fixed"ni buzmasin */
+body.video-fs .sheet { transform: none !important; animation: none !important; overflow: hidden; }
+body.video-fs .sheet-close { display: none; }
+
 .player .err { color: var(--hint); font-size: 13px; margin-top: 6px; }
 .player .err:empty { display: none; }
 .player .audio { margin-top: 6px; }
@@ -419,8 +474,10 @@ main { padding: 8px 12px calc(24px + env(safe-area-inset-bottom)); }
   .detail-head h2 { font-size: 30px; margin-bottom: 12px; padding-right: 40px; }
   .facts span { font-size: 13px; padding: 3px 9px; }
   .desc { font-size: 15px; line-height: 1.6; }
-  .actions { grid-template-columns: 2fr 1fr 1fr 1fr; }
-  .actions .primary { grid-column: auto; }
+  /* tugmalar soni har xil (admin uchun +2) — bitta qatorga moslashadi */
+  .actions { display: flex; }
+  .actions button { flex: 1 1 0; min-width: 0; white-space: nowrap; }
+  .actions .primary { flex-grow: 2; }
   .actions button { padding: 13px; font-size: 15px; }
   .actions button:hover:not(:disabled) { filter: brightness(1.12); }
   .player video { border-radius: 14px; }

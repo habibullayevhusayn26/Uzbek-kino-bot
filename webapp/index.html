@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
   <title>Kino bot</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="app.css">
+  <!-- defer: sahifa skriptlarni kutmasdan chiziladi (tartib saqlanadi) -->
+  <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
   <header class="top">
@@ -14,7 +16,7 @@
     <a class="brand" href="#" id="brand" aria-label="Bosh sahifa"><span class="brand-logo">🎬</span><span class="brand-name">Kino<b>Bot</b></span></a>
     <div class="search">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 3a7.5 7.5 0 0 1 5.96 12.06l4.24 4.24-1.4 1.4-4.24-4.24A7.5 7.5 0 1 1 10.5 3Zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11Z"/></svg>
-      <input id="search" type="search" placeholder="Kino nomi, kodi yoki syujeti..." autocomplete="off" enterkeyhint="search">
+      <input id="search" type="search" placeholder="Kino qidirish..." autocomplete="off" enterkeyhint="search">
       <button id="aiSearch" class="icon-btn ai-btn" title="AI bilan qidirish (Enter)" aria-label="AI bilan qidirish" hidden>✨ AI</button>
       <button id="random" class="icon-btn" title="Tasodifiy kino" aria-label="Tasodifiy kino">🎲</button>
       <button id="admin" class="icon-btn" title="Admin panel" aria-label="Admin panel" hidden>🛠</button>
@@ -22,10 +24,10 @@
     </div>
     </div>
     <nav class="tabs" id="tabs">
-      <button data-tab="new" class="active">Yangi</button>
-      <button data-tab="rating">Reyting</button>
-      <button data-tab="year">Yil</button>
-      <button data-tab="fav">⭐ Sevimlilar</button>
+      <button data-tab="new" class="active"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l1.9 5.6 5.6 1.9-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.9z"/><path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/></svg><span>Yangi</span></button>
+      <button data-tab="rating"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.7 5.5 6 .9-4.35 4.2 1.03 6-5.38-2.83-5.38 2.83 1.03-6L3.3 9.6l6-.9z"/></svg><span>Reyting</span></button>
+      <button data-tab="year"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2.5v2H5.5A2.5 2.5 0 0 0 3 7v11.5A2.5 2.5 0 0 0 5.5 21h13a2.5 2.5 0 0 0 2.5-2.5V7a2.5 2.5 0 0 0-2.5-2.5H17v-2h-2v2H9v-2zM5 9.5h14v9a.5.5 0 0 1-.5.5h-13a.5.5 0 0 1-.5-.5z"/></svg><span>Yil</span></button>
+      <button data-tab="fav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.6s-8.1-4.9-8.1-10.6A4.7 4.7 0 0 1 12 7.1a4.7 4.7 0 0 1 8.1 2.9c0 5.7-8.1 10.6-8.1 10.6z"/></svg><span>Sevimlilar</span></button>
     </nav>
     <div class="chips" id="genres"></div>
   </header>
@@ -47,7 +49,5 @@
 
   <div class="toast" id="toast" hidden></div>
 
-  <script src="vendor/hls.min.js"></script>
-  <script src="app.js"></script>
 </body>
 </html>

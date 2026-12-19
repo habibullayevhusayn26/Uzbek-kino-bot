@@ -9,6 +9,7 @@ const { createAiSearch } = require('./ai-search');
 const { createAliasWorker } = require('./aliases');
 const { registerAdminPanel } = require('./bot-admin');
 const { QUALITIES } = require('./admin');
+const { installButtonColors } = require('./button-style');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -181,6 +182,8 @@ function sendMovie(ctx, movie) {
 
 // TELEGRAM_API_ROOT — ixtiyoriy (o'z Bot API serveri yoki test uchun)
 const bot = new Telegraf(token, process.env.TELEGRAM_API_ROOT ? { telegram: { apiRoot: process.env.TELEGRAM_API_ROOT } } : {});
+installButtonColors(bot.telegram); // barcha tugmalar rangli (Bot API 9.4 style)
+bot.use((ctx, next) => { installButtonColors(ctx.telegram); return next(); }); // har update uchun yangi Telegram obyekti
 const pendingSearch = new Map();
 
 // Foydalanuvchilarni bazaga yozish (har bir foydalanuvchi uchun soatiga bir martadan ko'p emas)

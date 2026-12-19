@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
+const zlib = require('zlib');
 const { createAdmin, QUALITIES } = require('./admin');
 const UPLOADS_DIR = path.join(__dirname, 'uploads'); // eski yuklangan posterlar
 const { createSearch } = require('./search');
@@ -94,7 +95,13 @@ function verifyInitData(initData, botToken, maxAgeSeconds = 24 * 60 * 60) {
 }
 
 function sendJson(res, status, data) {
-  const body = JSON.stringify(data);
+  let body = JSON.stringify(data);
+  const accept = (res.req && res.req.headers['accept-encoding']) || '';
+  if (body.length > 1400 && /\bgzip\b/.test(accept)) {
+    body = zlib.gzipSync(body, { level: 6 });
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
@@ -102,19 +109,77 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-function serveStatic(req, res, pathname) {
-  if (VENDOR_FILES[pathname]) {
-    return fs.readFile(VENDOR_FILES[pathname], (error, data) => {
-      if (error) {
-        res.writeHead(404);
-        return res.end();
+// ---------- statik fayllar: siqish (br/gzip), ETag, versiyali uzoq kesh ----------
+const COMPRESSIBLE = /^(text\/|application\/(javascript|json)|image\/svg)/;
+const staticCache = new Map(); // filePath -> { mtimeMs, data, etag, br, gzip }
+
+function loadStatic(filePath) {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile()) throw new Error('not a file');
+  const cached = staticCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) return cached;
+  let data = fs.readFileSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.html') {
+    // app.js / app.css ga versiya — brauzer ularni yil davomida keshlaydi, yangilansa avtomatik yangi versiya
+    data = Buffer.from(data.toString('utf8').replace(/(src|href)="(app\.(?:js|css))"/g, (m, attr, file) => {
+      try {
+        const asset = loadStatic(path.join(WEBAPP_DIR, file));
+        return `${attr}="${file}?v=${asset.etag.slice(1, 11)}"`;
+      } catch {
+        return m;
       }
-      res.writeHead(200, {
-        'Content-Type': 'application/javascript; charset=utf-8',
-        'Cache-Control': 'public, max-age=86400'
-      });
-      res.end(data);
-    });
+    }));
+  }
+  const type = MIME[ext] || 'application/octet-stream';
+  const entry = {
+    mtimeMs: stat.mtimeMs,
+    data,
+    type,
+    etag: `"${crypto.createHash('sha1').update(data).digest('hex').slice(0, 20)}"`,
+    br: null,
+    gzip: null
+  };
+  if (COMPRESSIBLE.test(type) && data.length > 1024) {
+    entry.br = zlib.brotliCompressSync(data, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: data.length > 200000 ? 9 : 11 } });
+    entry.gzip = zlib.gzipSync(data, { level: 9 });
+  }
+  if (staticCache.size > 200) staticCache.delete(staticCache.keys().next().value);
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+function sendStatic(req, res, filePath, cacheControl) {
+  let entry;
+  try {
+    entry = loadStatic(filePath);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Topilmadi');
+  }
+  const headers = { 'Content-Type': entry.type, 'Cache-Control': cacheControl, ETag: entry.etag, Vary: 'Accept-Encoding' };
+  if (req.headers['if-none-match'] === entry.etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+  const accept = req.headers['accept-encoding'] || '';
+  let body = entry.data;
+  if (entry.br && /\bbr\b/.test(accept)) {
+    body = entry.br;
+    headers['Content-Encoding'] = 'br';
+  } else if (entry.gzip && /\bgzip\b/.test(accept)) {
+    body = entry.gzip;
+    headers['Content-Encoding'] = 'gzip';
+  }
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+function serveStatic(req, res, pathname, search = '') {
+  if (VENDOR_FILES[pathname]) {
+    // faqat kerak bo'lganda yuklanadi (HLS kino ochilganda); kutubxona versiyasi o'zgarmaydi
+    return sendStatic(req, res, VENDOR_FILES[pathname], 'public, max-age=604800');
   }
   let baseDir = WEBAPP_DIR;
   let relative = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
@@ -127,18 +192,12 @@ function serveStatic(req, res, pathname) {
     res.writeHead(403);
     return res.end('Forbidden');
   }
-  fs.readFile(filePath, (error, data) => {
-    if (error) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end('Topilmadi');
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300'
-    });
-    res.end(data);
-  });
+  const ext = path.extname(filePath).toLowerCase();
+  const versioned = /(^|&)v=/.test(search.replace(/^\?/, ''));
+  const cacheControl = ext === '.html' ? 'no-cache'
+    : versioned ? 'public, max-age=31536000, immutable'
+      : 'public, max-age=0, must-revalidate';
+  sendStatic(req, res, filePath, cacheControl);
 }
 
 function startServer({
@@ -567,7 +626,7 @@ function startServer({
       res.writeHead(405);
       return res.end();
     }
-    serveStatic(req, res, url.pathname);
+    serveStatic(req, res, url.pathname, url.search);
   });
 
   server.listen(port, () => {

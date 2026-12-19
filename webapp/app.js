@@ -11,6 +11,12 @@
     tg.ready();
     tg.expand();
     try { tg.setHeaderColor('bg_color'); } catch {}
+    // Yorug'/qorong'i ko'rinish — foydalanuvchining Telegram mavzusiga qarab
+    const applyScheme = () => {
+      document.documentElement.dataset.scheme = tg.colorScheme === 'light' ? 'light' : 'dark';
+    };
+    applyScheme();
+    try { tg.onEvent('themeChanged', applyScheme); } catch {}
     // Telefonda pastga surilganda ilova yopilib ketmasin (ro'yxatni aylantirishga xalaqit beradi)
     try { if (tg.isVersionAtLeast('7.7')) tg.disableVerticalSwipes(); } catch {}
   }
@@ -130,9 +136,11 @@
   }
 
   function posterImg(src, alt) {
-    const img = el('img', { alt: alt || '', loading: 'lazy', referrerpolicy: 'no-referrer' });
-    if (src) img.src = src;
+    const img = el('img', { alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
+    // yuklangach silliq paydo bo'ladi (iOS uslubida)
+    img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
     img.addEventListener('error', () => { img.style.visibility = 'hidden'; }, { once: true });
+    if (src) img.src = src;
     return img;
   }
 
@@ -962,6 +970,22 @@
     });
   }
 
+  // HLS pleyer (625 KB) faqat HLS kino ochilganda yuklanadi — sahifa yengil
+  let hlsLoading = null;
+  function loadHls() {
+    if (window.Hls) return Promise.resolve();
+    if (!hlsLoading) {
+      hlsLoading = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = '/vendor/hls.min.js';
+        script.onload = resolve;
+        script.onerror = () => { hlsLoading = null; reject(new Error('Pleyer yuklanmadi')); };
+        document.head.append(script);
+      });
+    }
+    return hlsLoading;
+  }
+
   const nativeHls = () => document.createElement('video').canPlayType('application/vnd.apple.mpegurl') !== '';
 
   async function playIn(container, movie, playBtn) {
@@ -977,6 +1001,7 @@
       container.replaceChildren(el('div', { class: 'err', text: error.message }));
       return;
     }
+    if (source.kind === 'hls' && !window.Hls) await loadHls().catch(() => {}); // iPhone'da o'zi ham o'ynaydi
     playBtn.hidden = true;
 
     const video = el('video', {

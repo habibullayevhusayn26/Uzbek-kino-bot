@@ -1,12 +1,11 @@
-// Admin panel API: yangi kino qo'shish, o'chirish, poster yuklash, videoni tekshirish
-const fs = require('fs');
-const path = require('path');
+// Admin amallari: kino qo'shish, o'chirish, poster saqlash, videoni tekshirish.
+// Bu funksiyalar ham Mini App API (handle), ham botdagi admin panel tomonidan ishlatiladi.
 const crypto = require('crypto');
 
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
 const QUALITIES = ['360P', '480P', '720P', '1080P', '2160P', 'HD'];
-const IMAGE_TYPES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const MAX_JSON = 8 * 1024 * 1024; // poster base64 bilan birga
+const MAX_POSTER = 5 * 1024 * 1024;
 
 function readJson(req, limit = MAX_JSON) {
   return new Promise((resolve, reject) => {
@@ -34,8 +33,10 @@ function readJson(req, limit = MAX_JSON) {
 
 const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 const isHttpUrl = (value) => /^https?:\/\/[^\s]+$/i.test(value);
+const isLocalPoster = (value) => /^\/(posters|uploads)\/[\w.-]+$/.test(value);
+const userError = (message, status = 400, extra = {}) => Object.assign(new Error(message), { status, ...extra });
 
-function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetResolved, toDetail }) {
+function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetResolved, toDetail, storage, onMovieAdded }) {
   const isAdmin = (user) => Boolean(user && adminIds.has(String(user.id)));
 
   function newCode() {
@@ -63,7 +64,7 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
 
     if (!title) errors.push('Kino nomini kiriting');
     if (!isHttpUrl(videoUrl)) errors.push('Video havolasi http(s):// bilan boshlanishi kerak');
-    if (poster && !isHttpUrl(poster) && !poster.startsWith('/uploads/')) errors.push('Poster havolasi noto‘g‘ri');
+    if (poster && !isHttpUrl(poster) && !isLocalPoster(poster)) errors.push('Poster havolasi noto‘g‘ri');
     if (year !== null && (!Number.isInteger(year) || year < 1900 || year > 2100)) errors.push('Yil 1900–2100 oralig‘ida bo‘lsin');
     if (rating !== null && (!Number.isFinite(rating) || rating < 0 || rating > 10)) errors.push('Reyting 0–10 oralig‘ida bo‘lsin');
     if (quality && !QUALITIES.includes(quality)) errors.push('Sifat noto‘g‘ri');
@@ -83,17 +84,98 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
     };
   }
 
-  async function savePoster(dataUrl) {
-    const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
-    if (!match) throw Object.assign(new Error('Faqat JPG, PNG yoki WEBP rasm'), { status: 400 });
-    const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.length > 5 * 1024 * 1024) throw Object.assign(new Error('Rasm 5 MB dan oshmasin'), { status: 413 });
-    await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
-    const name = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${IMAGE_TYPES[match[1]]}`;
-    await fs.promises.writeFile(path.join(UPLOADS_DIR, name), buffer);
-    return `/uploads/${name}`;
+  /** Video havolasi ishlaydimi: { ok, kind } */
+  async function checkVideo(url) {
+    const value = String(url || '').trim();
+    if (!isHttpUrl(value)) throw userError('Havola noto‘g‘ri');
+    const found = await probe(value, '');
+    return found ? { ok: true, kind: found.kind } : { ok: false };
   }
 
+  /** Poster rasmini bazaga saqlash; manzil qaytaradi (/posters/...) */
+  async function savePosterBuffer(buffer, type) {
+    if (!IMAGE_TYPES.includes(type)) throw userError('Faqat JPG, PNG yoki WEBP rasm');
+    if (!buffer || !buffer.length) throw userError('Rasm bo‘sh');
+    if (buffer.length > MAX_POSTER) throw userError('Rasm 5 MB dan oshmasin', 413);
+    return storage.savePoster(buffer, type);
+  }
+
+  async function savePosterDataUrl(dataUrl) {
+    const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+    if (!match) throw userError('Faqat JPG, PNG yoki WEBP rasm');
+    return savePosterBuffer(Buffer.from(match[2], 'base64'), match[1]);
+  }
+
+  /**
+   * Yangi kino. force=false bo'lsa video havolasi oldin tekshiriladi.
+   * Xato: err.status (400 — validatsiya, 422 + needConfirm — video ochilmadi)
+   */
+  async function createMovie(body, userId, { force = false } = {}) {
+    const { errors, data } = validate(body);
+    if (errors.length) throw userError(errors.join('\n'));
+    if (!force && !(await probe(data.videoUrl, ''))) {
+      throw userError('Video havolasi ochilmadi', 422, { needConfirm: true });
+    }
+
+    const { id, code } = newCode();
+    const now = new Date().toISOString();
+    const movie = {
+      id,
+      code,
+      fileId: id,
+      driveFileId: '',
+      fileName: '',
+      sourceType: 'admin',
+      title: data.title,
+      description: data.description,
+      year: data.year,
+      genre: data.genre,
+      rating: data.rating,
+      quality: data.quality,
+      hasCustomMetadata: true,
+      isTop: false,
+      isPremium: false,
+      posterImage: data.poster,
+      headerImage: '',
+      showInHeader: false,
+      poster: data.poster,
+      heroPoster: '',
+      heroFeatured: false,
+      thumbnail: data.poster,
+      headerCrop: null,
+      likes: 0,
+      dislikes: 0,
+      streamUrl: data.videoUrl,
+      videoUrl: data.videoUrl,
+      cdnUrl: data.videoUrl,
+      altUrls: [],
+      needsReferer: false,
+      sourceUrl: '',
+      webViewLink: '',
+      mimeType: /\.m3u8(\?|$)/i.test(data.videoUrl) ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+      size: 0,
+      createdTime: now,
+      modifiedTime: now,
+      addedBy: userId
+    };
+    await movieStore.add(movie); // avval bazaga yoziladi, xato bo'lsa xotira o'zgarmaydi
+    reindex();
+    console.log(`Admin ${userId} kino qo‘shdi: ${movie.title} (${movie.code})`);
+    if (onMovieAdded) onMovieAdded(movie); // masalan: muqobil nomlarni AI bilan yaratish
+    return movie;
+  }
+
+  async function deleteMovie(code, userId) {
+    const movie = findByCode(code);
+    if (!movie) throw userError('Kino topilmadi', 404);
+    await movieStore.remove(movie);
+    forgetResolved(movie.code);
+    reindex();
+    console.log(`Admin ${userId} kinoni o‘chirdi: ${movie.title} (${movie.code})`);
+    return movie;
+  }
+
+  // ---------- Mini App HTTP API ----------
   // true qaytarsa — so'rov shu yerda javob berildi
   async function handle(req, res, parts, user, sendJson) {
     if (parts[1] !== 'admin') return false;
@@ -108,105 +190,36 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
     }
 
     try {
-      // Video havolasi ishlashini tekshirish
       if (req.method === 'POST' && parts[2] === 'check') {
         const { url } = await readJson(req, 64 * 1024);
-        if (!isHttpUrl(String(url || '').trim())) {
-          sendJson(res, 400, { error: 'Havola noto‘g‘ri' });
-          return true;
-        }
-        const found = await probe(String(url).trim(), '');
-        sendJson(res, 200, found ? { ok: true, kind: found.kind } : { ok: false });
+        sendJson(res, 200, await checkVideo(url));
         return true;
       }
 
       if (req.method === 'POST' && parts[2] === 'upload') {
         const { data } = await readJson(req);
-        sendJson(res, 200, { url: await savePoster(data) });
+        sendJson(res, 200, { url: await savePosterDataUrl(data) });
         return true;
       }
 
-      // Yangi kino qo'shish
       if (req.method === 'POST' && parts[2] === 'movies' && !parts[3]) {
         const body = await readJson(req);
-        const { errors, data } = validate(body);
-        if (errors.length) {
-          sendJson(res, 400, { error: errors.join('\n') });
-          return true;
-        }
-        if (!body.force) {
-          const found = await probe(data.videoUrl, '');
-          if (!found) {
-            sendJson(res, 422, { error: 'Video havolasi ochilmadi', needConfirm: true });
-            return true;
-          }
-        }
-
-        const { id, code } = newCode();
-        const now = new Date().toISOString();
-        const movie = {
-          id,
-          code,
-          fileId: id,
-          driveFileId: '',
-          fileName: '',
-          sourceType: 'admin',
-          title: data.title,
-          description: data.description,
-          year: data.year,
-          genre: data.genre,
-          rating: data.rating,
-          quality: data.quality,
-          hasCustomMetadata: true,
-          isTop: false,
-          isPremium: false,
-          posterImage: data.poster,
-          headerImage: '',
-          showInHeader: false,
-          poster: data.poster,
-          heroPoster: '',
-          heroFeatured: false,
-          thumbnail: data.poster,
-          headerCrop: null,
-          likes: 0,
-          dislikes: 0,
-          streamUrl: data.videoUrl,
-          videoUrl: data.videoUrl,
-          cdnUrl: data.videoUrl,
-          altUrls: [],
-          needsReferer: false,
-          sourceUrl: '',
-          webViewLink: '',
-          mimeType: /\.m3u8(\?|$)/i.test(data.videoUrl) ? 'application/vnd.apple.mpegurl' : 'video/mp4',
-          size: 0,
-          createdTime: now,
-          modifiedTime: now,
-          addedBy: user.id
-        };
-        await movieStore.add(movie); // avval bazaga yoziladi, xato bo'lsa xotira o'zgarmaydi
-        reindex();
-        console.log(`Admin ${user.id} kino qo‘shdi: ${movie.title} (${movie.code})`);
+        const movie = await createMovie(body, user.id, { force: Boolean(body.force) });
         sendJson(res, 201, toDetail(movie));
         return true;
       }
 
-      // Kinoni o'chirish
       if (req.method === 'DELETE' && parts[2] === 'movies' && parts[3]) {
-        const movie = findByCode(decodeURIComponent(parts[3]));
-        if (!movie) {
-          sendJson(res, 404, { error: 'Kino topilmadi' });
-          return true;
-        }
-        await movieStore.remove(movie);
-        forgetResolved(movie.code);
-        reindex();
-        console.log(`Admin ${user.id} kinoni o‘chirdi: ${movie.title} (${movie.code})`);
+        await deleteMovie(decodeURIComponent(parts[3]), user.id);
         sendJson(res, 200, { ok: true });
         return true;
       }
     } catch (error) {
-      sendJson(res, error.status || 500, { error: error.status ? error.message : 'Server xatosi' });
       if (!error.status) console.error('Admin API xatosi:', error);
+      sendJson(res, error.status || 500, {
+        error: error.status ? error.message : 'Server xatosi',
+        ...(error.needConfirm ? { needConfirm: true } : {})
+      });
       return true;
     }
 
@@ -214,7 +227,7 @@ function createAdmin({ adminIds, movieStore, reindex, findByCode, probe, forgetR
     return true;
   }
 
-  return { handle, isAdmin };
+  return { handle, isAdmin, createMovie, deleteMovie, checkVideo, savePosterBuffer, QUALITIES };
 }
 
-module.exports = { createAdmin, UPLOADS_DIR, QUALITIES };
+module.exports = { createAdmin, QUALITIES };

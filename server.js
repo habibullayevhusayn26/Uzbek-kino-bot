@@ -3,7 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
-const { createAdmin, UPLOADS_DIR, QUALITIES } = require('./admin');
+const { createAdmin, QUALITIES } = require('./admin');
+const UPLOADS_DIR = path.join(__dirname, 'uploads'); // eski yuklangan posterlar
 const { createSearch } = require('./search');
 const { createAiSearch } = require('./ai-search');
 
@@ -140,6 +141,7 @@ function startServer({
   storage = memoryStorage(),
   // Telegram webhook: { path, handler } — bot.js beradi (Render'da)
   webhook = null,
+  onMovieAdded = null,
   // Kino qo'shish/o'chirish: avval bazaga, keyin xotiraga (bot.js beradi)
   movieStore = {
     async add(movie) { movies.push(movie); },
@@ -313,7 +315,9 @@ function startServer({
     findByCode,
     probe,
     forgetResolved: (code) => resolveCache.delete(code),
-    toDetail
+    toDetail,
+    storage,
+    onMovieAdded
   });
 
   function authUser(req) {
@@ -335,10 +339,13 @@ function startServer({
       const limit = Math.min(60, Math.max(1, Number(url.searchParams.get('limit')) || 30));
 
       let list;
+      let topScore = 0;
       if (q) {
         // Xatolarga chidamli qidiruv — eng mos natija birinchi (saralash tab'i e'tiborga olinmaydi)
         const byCode = new Map(indexed.map((item) => [item.movie.code, item]));
-        list = search.search(q, { limit: 500 }).map((r) => byCode.get(r.movie.code)).filter(Boolean);
+        const found = search.search(q, { limit: 500 });
+        topScore = found[0] ? found[0].score : 0;
+        list = found.map((r) => byCode.get(r.movie.code)).filter(Boolean);
       } else {
         list = [...indexed].sort(sorters[sort]);
       }
@@ -346,6 +353,7 @@ function startServer({
 
       return sendJson(res, 200, {
         total: list.length,
+        topScore, // Mini App: past bo'lsa — AI qidiruvni avtomatik ishga tushiradi
         items: list.slice(offset, offset + limit).map((item) => toListItem(item.movie))
       });
     }
@@ -444,6 +452,26 @@ function startServer({
       });
       return;
     }
+    // Bazada saqlangan posterlar
+    if (url.pathname.startsWith('/posters/') && req.method === 'GET') {
+      const id = url.pathname.slice('/posters/'.length);
+      Promise.resolve(storage.getPoster ? storage.getPoster(id) : null).then((poster) => {
+        if (!poster) {
+          res.writeHead(404);
+          return res.end();
+        }
+        res.writeHead(200, {
+          'Content-Type': poster.type,
+          'Content-Length': poster.data.length,
+          'Cache-Control': 'public, max-age=31536000, immutable'
+        });
+        res.end(poster.data);
+      }).catch(() => {
+        res.writeHead(500);
+        res.end();
+      });
+      return;
+    }
     if (url.pathname === '/proxy' && (req.method === 'GET' || req.method === 'HEAD')) {
       handleProxy(req, res, url).catch((error) => {
         console.error('Proxy xatosi:', error.message);
@@ -465,6 +493,7 @@ function startServer({
   return {
     close: (callback) => server.close(callback),
     reindex,
+    admin,
     httpServer: server
   };
 }
@@ -472,7 +501,15 @@ function startServer({
 // Test/lokal uchun: sevimlilarni faqat xotirada saqlaydigan ombor
 function memoryStorage() {
   const favorites = new Map();
+  const posters = new Map();
   return {
+    async savePoster(buffer, type = 'image/jpeg') {
+      const ext = /png/.test(type) ? 'png' : /webp/.test(type) ? 'webp' : 'jpg';
+      const id = `${crypto.randomBytes(8).toString('hex')}.${ext}`;
+      posters.set(id, { type, data: buffer });
+      return `/posters/${id}`;
+    },
+    async getPoster(id) { return posters.get(id) || null; },
     async getFavorites(userId) { return [...(favorites.get(String(userId)) || [])]; },
     async toggleFavorite(userId, code) {
       const list = favorites.get(String(userId)) || [];

@@ -166,7 +166,48 @@
     statusEl.textContent = state.ai && state.q ? '✨ AI qidirmoqda...' : '';
     countEl.textContent = '';
     updateAiButton();
+    renderHero();
     load();
+  }
+
+  // AI natijalari keshi (bir xil so'rov qayta yozilsa — darhol)
+  const aiCache = new Map();
+  async function fetchAi(q) {
+    const key = q.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (aiCache.has(key)) return aiCache.get(key);
+    const data = await api(`/api/ai-search?q=${encodeURIComponent(q)}`);
+    if (!data.aiError) {
+      if (aiCache.size > 100) aiCache.delete(aiCache.keys().next().value);
+      aiCache.set(key, data);
+    }
+    return data;
+  }
+
+  function renderAiCount(info) {
+    countEl.textContent = info.aiError
+      ? `⚠️ ${info.aiError} — oddiy qidiruv natijalari: ${state.total} ta`
+      : `✨ AI natijalari: ${state.total} ta${info.note ? ' · ' + info.note : ''}`;
+  }
+
+  // Lokal natija ishonchsiz bo'lsa — AI fonda tekshiradi va topsa natijani almashtiradi
+  async function upgradeWithAi(id, q) {
+    try {
+      const data = await fetchAi(q);
+      if (id !== state.requestId || !data.ai || !data.items.length) {
+        if (id === state.requestId) countEl.textContent = countEl.textContent.replace(' · ✨ AI tekshirmoqda…', '');
+        return;
+      }
+      state.ai = true;
+      state.done = true;
+      state.total = data.total;
+      state.aiInfo = data;
+      grid.replaceChildren(...data.items.map(card));
+      renderAiCount(data);
+      statusEl.textContent = '';
+      updateAiButton();
+    } catch {
+      if (id === state.requestId) countEl.textContent = countEl.textContent.replace(' · ✨ AI tekshirmoqda…', '');
+    }
   }
 
   async function load() {
@@ -185,7 +226,7 @@
         state.done = true;
       } else if (state.ai && state.q) {
         // Gemini AI qidiruv
-        const data = await api(`/api/ai-search?q=${encodeURIComponent(state.q)}`);
+        const data = await fetchAi(state.q);
         if (id !== state.requestId) return;
         items = data.items;
         state.total = data.total;
@@ -202,8 +243,11 @@
         const data = await api(`/api/movies?${params}`);
         items = data.items;
         state.total = data.total;
+        const firstPage = state.offset === 0;
         state.offset += items.length;
         state.done = state.offset >= data.total || !items.length;
+        // Topildi, lekin aniq emas (xato yozilgan, boshqa tilda...) — AI fonda yordam beradi
+        state.needAi = Boolean(firstPage && data.total && state.q.length >= 3 && (data.topScore || 0) < 650);
 
         // Oddiy qidiruv hech narsa topmasa — avtomatik AI qidiruvga o'tamiz
         if (!data.total && state.q.length >= 3 && id === state.requestId) {
@@ -222,12 +266,14 @@
       grid.append(...items.map(card));
       const aiMode = state.ai && state.q && state.tab !== 'fav';
       if (aiMode) {
-        const info = state.aiInfo || {};
-        countEl.textContent = info.aiError
-          ? `⚠️ ${info.aiError} — oddiy qidiruv natijalari: ${state.total} ta`
-          : `✨ AI natijalari: ${state.total} ta${info.note ? ' · ' + info.note : ''}`;
+        renderAiCount(state.aiInfo || {});
       } else {
         countEl.textContent = state.total ? `${state.total.toLocaleString('uz')} ta kino` : '';
+        if (state.needAi) {
+          state.needAi = false;
+          countEl.textContent += ' · ✨ AI tekshirmoqda…';
+          upgradeWithAi(id, state.q);
+        }
       }
       statusEl.textContent = !state.total
         ? (state.tab === 'fav' ? 'Sevimlilar ro‘yxati bo‘sh' : aiMode ? 'Bazadan mos kino topilmadi. Boshqacha yozib ko‘ring.' : 'Hech narsa topilmadi')
@@ -793,8 +839,74 @@
   backdrop.addEventListener('click', closeDetail);
   if (tg) tg.BackButton.onClick(closeDetail);
 
+  // ---------- hero banner (kompyuterda) ----------
+  const desktopMq = window.matchMedia('(min-width: 900px)');
+  let heroMovie = null;
+
+  async function loadHero() {
+    if (!desktopMq.matches || heroMovie) return renderHero();
+    try {
+      const data = await api('/api/movies?sort=new&limit=60');
+      const pool = data.items.filter((m) => m.poster && Number(m.rating) >= 7);
+      const pick = (pool.length ? pool : data.items)[Math.floor(Math.random() * Math.min(pool.length || data.items.length, 25))];
+      if (pick) heroMovie = await api(`/api/movies/${encodeURIComponent(pick.code)}`);
+    } catch {}
+    renderHero();
+  }
+
+  function renderHero() {
+    const hero = $('hero');
+    const show = Boolean(desktopMq.matches && heroMovie && !state.q && !state.genre && state.tab !== 'fav');
+    hero.hidden = !show;
+    if (!show || hero.dataset.code === heroMovie.code) return;
+    const m = heroMovie;
+    hero.dataset.code = m.code;
+    const bg = el('div', { class: 'hero-bg' });
+    if (m.poster) bg.style.backgroundImage = `url("${m.poster.replace(/"/g, '%22')}")`;
+    const facts = [m.year, m.quality, m.rating && `★ ${m.rating}`, ...(m.genre || '').split(',').map((g) => g.trim())]
+      .filter(Boolean).map((t) => el('span', { text: String(t) }));
+    hero.replaceChildren(
+      bg,
+      posterImg(m.poster, m.title),
+      el('div', { class: 'hero-info' }, [
+        el('div', { class: 'hero-label', text: '🔥 Tavsiya etamiz' }),
+        el('h1', { text: m.title }),
+        el('div', { class: 'facts' }, facts),
+        m.description ? el('p', { text: m.description.replace(/\s+/g, ' ') }) : null,
+        el('div', { class: 'hero-actions' }, [
+          el('button', { class: 'primary', text: '▶️ Ko‘rish', onclick: () => { showDetail(m); setTimeout(() => detailEl.querySelector('.actions .primary')?.click(), 50); } }),
+          el('button', { text: 'ℹ️ Batafsil', onclick: () => showDetail(m) })
+        ])
+      ])
+    );
+  }
+  desktopMq.addEventListener('change', loadHero);
+
   // ---------- start ----------
   async function init() {
+    $('sheetClose').addEventListener('click', closeDetail);
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !sheet.hidden) closeDetail();
+      // "/" — qidiruvga o'tish (saytlardagidek)
+      if (event.key === '/' && document.activeElement !== searchEl && sheet.hidden) {
+        event.preventDefault();
+        searchEl.focus();
+      }
+    });
+    $('brand').addEventListener('click', (event) => {
+      event.preventDefault();
+      searchEl.value = '';
+      state.q = '';
+      state.ai = false;
+      state.genre = '';
+      state.tab = 'new';
+      document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'new'));
+      document.querySelectorAll('#genres button').forEach((b, i) => b.classList.toggle('active', i === 0));
+      $('genres').hidden = false;
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      reset();
+    });
+    loadHero();
     updateFullscreenButton();
     $('fullscreen').addEventListener('click', () => {
       if (!canFullscreen) return;

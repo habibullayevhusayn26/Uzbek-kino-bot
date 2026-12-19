@@ -82,8 +82,21 @@ function createSearch(movies) {
   let entries = [];
   let byCode = new Map();
 
+  // Bitta nom varianti uchun indeks
+  function makeName(text, weight) {
+    const tokens = tokenize(text);
+    return tokens.length ? { tokens, phon: tokens.map(phonetic), joined: tokens.join(''), w: weight } : null;
+  }
+
   function build(movie) {
     const titleTokens = tokenize(movie.title);
+    // Nom variantlari: to'liq nom, "A / B | C" qismlari va AI yaratgan muqobil nomlar (ruscha, inglizcha...)
+    const parts = String(movie.title || '').split(/\s+[\/|]\s+|\s*\|\s*/).filter((p) => p.trim());
+    const names = [makeName(movie.title, 1)];
+    if (parts.length > 1) parts.forEach((p) => names.push(makeName(p, 0.98)));
+    (Array.isArray(movie.aliases) ? movie.aliases : []).forEach((a) => names.push(makeName(a, 0.95)));
+    const seen = new Set();
+    const uniqueNames = names.filter((n) => n && !seen.has(n.joined) && seen.add(n.joined));
     const descTokens = new Set(tokenize(movie.description));
     const descPhon = new Set([...descTokens].map(phonetic));
     const genreTokens = String(movie.genre || '').split(',').map((g) => normalize(g)).filter(Boolean);
@@ -93,6 +106,7 @@ function createSearch(movies) {
       joined: titleTokens.join(''),
       tokens: titleTokens,
       phon: titleTokens.map(phonetic),
+      names: uniqueNames,
       descTokens,
       descPhon,
       genres: genreTokens,
@@ -124,7 +138,44 @@ function createSearch(movies) {
     const nonYear = all.filter((t) => !/^(19|20)\d\d$/.test(t)).join(' ');
     const genreName = genreNames.has(nonYear) ? nonYear : null;
     const genreOnly = Boolean(genreName) || (phon.length > 0 && phon.every((p) => allGenreWords.has(p)));
-    return { raw: all, words, phon, years, joined: words.join(''), genreOnly, genreName };
+    return { raw: all, words, phon, years, joined: words.join(''), genreOnly, genreName, memo: words.map(() => new Map()) };
+  }
+
+  // So'rov bitta nom variantiga qanchalik mos
+  function nameScore(n, q) {
+    let score = 0;
+    if (q.joined.length >= 2) {
+      if (n.joined === q.joined) score = 1000;
+      else if (n.joined.startsWith(q.joined)) score = 650;
+      else if (q.joined.length >= 4 && n.joined.includes(q.joined)) score = 450;
+    }
+    if (q.words.length) {
+      let sum = 0;
+      let matched = 0;
+      for (let i = 0; i < q.words.length; i++) {
+        let best = 0;
+        const memo = q.memo[i]; // bir xil so'z uchun natija qayta hisoblanmaydi
+        for (let j = 0; j < n.tokens.length && best < 1; j++) {
+          const token = n.tokens[j];
+          let s = memo.get(token);
+          if (s === undefined) {
+            s = tokenMatch(q.words[i], q.phon[i], token, n.phon[j]);
+            memo.set(token, s);
+          }
+          if (s > best) best = s;
+        }
+        if (best > 0) matched++;
+        sum += best;
+      }
+      const avg = sum / q.words.length;
+      const coverage = matched / q.words.length;
+      if (coverage >= 0.5 && avg >= 0.45) {
+        // nomdagi ortiqcha so'zlar uchun ozgina jarima — qisqa aniq nom yuqoriroq
+        const extra = Math.max(0, n.tokens.length - q.words.length) * 6;
+        score = Math.max(score, Math.round(400 * avg * coverage) - extra + (coverage === 1 ? 60 : 0));
+      }
+    }
+    return score;
   }
 
   // Bitta kino uchun ball (0 — mos emas)
@@ -139,31 +190,14 @@ function createSearch(movies) {
       return score;
     }
 
-    if (q.joined.length >= 2) {
-      if (e.joined === q.joined) score = 1000;
-      else if (e.joined.startsWith(q.joined)) score = 650;
-      else if (q.joined.length >= 4 && e.joined.includes(q.joined)) score = 450;
+    // Eng mos nom varianti (asosiy nom, "/" qismlari, muqobil nomlar)
+    for (const name of e.names) {
+      const s = nameScore(name, q) * name.w;
+      if (s > score) score = s;
     }
+    score = Math.round(score);
 
     if (q.words.length) {
-      let sum = 0;
-      let matched = 0;
-      for (let i = 0; i < q.words.length; i++) {
-        let best = 0;
-        for (let j = 0; j < e.tokens.length && best < 1; j++) {
-          const s = tokenMatch(q.words[i], q.phon[i], e.tokens[j], e.phon[j]);
-          if (s > best) best = s;
-        }
-        if (best > 0) matched++;
-        sum += best;
-      }
-      const avg = sum / q.words.length;
-      const coverage = matched / q.words.length;
-      if (coverage >= 0.5 && avg >= 0.45) {
-        // nomdagi ortiqcha so'zlar uchun ozgina jarima — qisqa aniq nom yuqoriroq
-        const extra = Math.max(0, e.tokens.length - q.words.length) * 6;
-        score = Math.max(score, Math.round(400 * avg * coverage) - extra + (coverage === 1 ? 60 : 0));
-      }
 
       // Janr so'zi ("komediya", "anime")
       const genreHits = q.phon.filter((p) => e.genreWords.has(p)).length;

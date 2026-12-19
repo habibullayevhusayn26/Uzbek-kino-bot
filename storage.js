@@ -1,9 +1,16 @@
 // Ma'lumotlar ombori: MongoDB (MONGODB_URI bo'lsa) yoki JSON fayllar (zaxira/lokal rejim).
 // Ikkala rejim bir xil interfeysga ega:
-//   init(), loadMovies(), insertMovie(movie), deleteMovie(code),
+//   init(), loadMovies(), insertMovie(movie), deleteMovie(code), updateMovie(code, fields),
+//   savePoster(buffer, type), getPoster(id),
 //   getFavorites(userId), toggleFavorite(userId, code), saveUser(user), stats(), close()
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+
+const POSTER_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+const EXT_TYPE = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
+const newPosterId = (type) => `${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}.${POSTER_EXT[type] || 'jpg'}`;
+const UPLOADS_DIR = path.join(__dirname, 'uploads');
 
 const MOVIES_JSON = path.join(__dirname, 'movies.json');
 const FAVORITES_JSON = path.join(__dirname, 'favorites.json');
@@ -30,6 +37,7 @@ function createMongoStorage({ uri, dbName }) {
   let moviesCol;
   let favoritesCol;
   let usersCol;
+  let postersCol;
 
   async function init() {
     await client.connect();
@@ -37,6 +45,7 @@ function createMongoStorage({ uri, dbName }) {
     moviesCol = db.collection('movies');
     favoritesCol = db.collection('favorites');
     usersCol = db.collection('users');
+    postersCol = db.collection('posters');
 
     await Promise.all([
       moviesCol.createIndex({ code: 1 }, { unique: true }),
@@ -107,6 +116,26 @@ function createMongoStorage({ uri, dbName }) {
       const upper = String(code).toUpperCase();
       await moviesCol.deleteOne({ code: upper });
       await favoritesCol.deleteMany({ code: upper });
+    },
+    async updateMovie(code, fields) {
+      await moviesCol.updateOne({ code: String(code).toUpperCase() }, { $set: fields });
+    },
+    // Ko'p kinoni bitta so'rovda yangilash: [{ code, fields }]
+    async updateMovies(updates) {
+      if (!updates.length) return;
+      await moviesCol.bulkWrite(updates.map(({ code, fields }) => ({
+        updateOne: { filter: { code: String(code).toUpperCase() }, update: { $set: fields } }
+      })), { ordered: false });
+    },
+    // Posterlar bazada saqlanadi — hosting diski tozalansa ham yo'qolmaydi
+    async savePoster(buffer, type) {
+      const id = newPosterId(type);
+      await postersCol.insertOne({ _id: id, type, data: buffer, size: buffer.length, createdAt: new Date() });
+      return `/posters/${id}`;
+    },
+    async getPoster(id) {
+      const doc = await postersCol.findOne({ _id: String(id) });
+      return doc ? { type: doc.type, data: Buffer.from(doc.data.buffer || doc.data) } : null;
     },
     async getFavorites(userId) {
       const docs = await favoritesCol.find({ userId: String(userId) }).sort({ createdAt: 1 }).toArray();
@@ -184,6 +213,32 @@ function createJsonStorage() {
       const upper = String(code).toUpperCase();
       movies = movies.filter((m) => m.code !== upper);
       await writeAtomic(MOVIES_JSON, movies, true);
+    },
+    async updateMovie(code, fields) {
+      return this.updateMovies([{ code, fields }]);
+    },
+    async updateMovies(updates) {
+      const byCode = new Map(movies.map((m) => [m.code, m]));
+      for (const { code, fields } of updates) {
+        const movie = byCode.get(String(code).toUpperCase());
+        if (movie) Object.assign(movie, fields);
+      }
+      await writeAtomic(MOVIES_JSON, movies, true);
+    },
+    async savePoster(buffer, type) {
+      const id = newPosterId(type);
+      await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
+      await fs.promises.writeFile(path.join(UPLOADS_DIR, id), buffer);
+      return `/posters/${id}`;
+    },
+    async getPoster(id) {
+      if (!/^[\w.-]+$/.test(String(id))) return null;
+      try {
+        const data = await fs.promises.readFile(path.join(UPLOADS_DIR, id));
+        return { type: EXT_TYPE[String(id).split('.').pop()] || 'image/jpeg', data };
+      } catch {
+        return null;
+      }
     },
     async getFavorites(userId) {
       return [...(favorites[String(userId)] || [])];

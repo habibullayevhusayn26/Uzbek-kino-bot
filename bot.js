@@ -6,6 +6,9 @@ const { startServer, candidateUrls } = require('./server');
 const { createSearch } = require('./search');
 const { createGemini } = require('./gemini');
 const { createAiSearch } = require('./ai-search');
+const { createAliasWorker } = require('./aliases');
+const { registerAdminPanel } = require('./bot-admin');
+const { QUALITIES } = require('./admin');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -65,7 +68,7 @@ function mainKeyboard(userId) {
   const rows = [];
   if (webAppEnabled) rows.push([Markup.button.webApp('🎬 Mini App', WEBAPP_URL)]);
   const bottom = ['⭐ Sevimlilar'];
-  if (webAppEnabled && isAdmin(userId)) bottom.push(Markup.button.webApp('🛠 Admin panel', `${WEBAPP_URL}/?admin=1`));
+  if (isAdmin(userId)) bottom.push('🛠 Admin panel'); // botdagi admin menyu (u yerda Mini App admin ham bor)
   return Markup.keyboard([
     ...rows,
     ['🔎 Kino qidirish', '🎲 Tasodifiy kino'],
@@ -194,13 +197,22 @@ bot.start(async (ctx) => {
   );
 });
 
-bot.command('admin', async (ctx) => {
-  if (!isAdmin(ctx.from.id)) return ctx.reply(`Siz admin emassiz. Sizning ID: ${ctx.from.id}`);
-  if (!webAppEnabled) return ctx.reply('Admin panel Mini App ichida. Avval .env ga WEBAPP_URL=https://... yozing.');
-  await ctx.reply(
-    `🛠 Admin panel\nBazada: ${movies.length.toLocaleString('uz')} ta kino`,
-    Markup.inlineKeyboard([[Markup.button.webApp('🛠 Admin panelni ochish', `${WEBAPP_URL}/?admin=1`)]])
-  );
+// Botning o'zidagi admin panel (/admin) — Mini App admin paneli bilan bir xil amallar
+registerAdminPanel(bot, {
+  isAdmin,
+  getAdmin: () => {
+    if (!server) throw new Error('Server hali ishga tushmagan');
+    return server.admin;
+  },
+  storage,
+  findByCode,
+  getGenres,
+  search,
+  sendMovie,
+  webApp: { enabled: webAppEnabled, url: WEBAPP_URL },
+  reloadMovies: () => reloadMovies(),
+  get aliasWorker() { return aliasWorker; },
+  qualities: QUALITIES
 });
 
 bot.command('id', (ctx) => ctx.reply(`Sizning Telegram ID: ${ctx.from.id}`));
@@ -316,6 +328,7 @@ bot.catch((error, ctx) => {
 });
 
 let server;
+let aliasWorker = null; // muqobil nomlar (AI) — fon jarayoni
 let reindexServer = () => {};
 
 // Kinolarni ombordan xotiraga (qayta) yuklash
@@ -360,6 +373,7 @@ async function main() {
     port: PORT,
     adminIds,
     movieStore,
+    onMovieAdded: (movie) => aliasWorker && aliasWorker.add(movie),
     search,
     aiSearch,
     webhook: BOT_MODE === 'webhook'
@@ -367,6 +381,19 @@ async function main() {
       : null
   });
   reindexServer = server.reindex;
+
+  // Ruscha/inglizcha nomlar bilan ham topilishi uchun: AI bir marta muqobil nomlarni yaratadi (fonda)
+  if (gemini && process.env.ALIASES !== 'off') {
+    let timer = null;
+    aliasWorker = createAliasWorker({
+      gemini,
+      storage,
+      movies,
+      // indeksni tez-tez qayta qurmaslik uchun — 3 soniyada bir marta
+      onUpdated: () => { clearTimeout(timer); timer = setTimeout(() => server.reindex(), 3000); }
+    });
+    aliasWorker.start();
+  }
 
   if (webAppEnabled) {
     // Chat pastidagi "Menu" tugmasini Mini App'ga aylantirish
@@ -396,6 +423,9 @@ async function startWebhook() {
     throw new Error('Webhook uchun https:// manzil kerak (WEBHOOK_URL yoki RENDER_EXTERNAL_URL)');
   }
   bot.botInfo = await bot.telegram.getMe();
+  // Javoblarni webhook javobi ichida emas, oddiy API orqali yuboramiz:
+  // aks holda sendVideo xatosini ushlab, matnli zaxira javobga o'tib bo'lmaydi
+  bot.telegram.webhookReply = false;
   const url = `${PUBLIC_URL}${WEBHOOK_PATH}`;
   await bot.telegram.setWebhook(url, { secret_token: WEBHOOK_SECRET, drop_pending_updates: false });
   console.log(`Webhook o‘rnatildi: ${url} (@${bot.botInfo.username})`);

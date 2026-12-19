@@ -274,3 +274,170 @@ main { padding: 8px 12px calc(24px + env(safe-area-inset-bottom)); }
   max-width: 90vw;
   text-align: center;
 }
+
+/* ---------- Brend va hero (telefonda brend yashirin) ---------- */
+.top-row { display: flex; align-items: center; gap: 12px; }
+.top-row .search { flex: 1; min-width: 0; }
+.brand { display: none; align-items: center; gap: 8px; color: var(--text); text-decoration: none; flex: none; }
+.brand-logo { font-size: 24px; }
+.brand-name { font-size: 20px; font-weight: 700; letter-spacing: -.3px; }
+.brand-name b { color: var(--accent); }
+.hero[hidden] { display: none; }
+
+/* ======================================================================
+   KOMPYUTER / KATTA EKRAN — web-sayt ko'rinishi
+   ====================================================================== */
+@media (min-width: 900px) {
+  html, body { font-size: 16px; }
+
+  .top {
+    padding: calc(14px + var(--safe-top)) 0 10px;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+  .top > * { max-width: 1400px; margin-left: auto; margin-right: auto; padding: 0 32px; }
+  .top-row { gap: 28px; }
+  .brand { display: inline-flex; }
+  .top-row .search { max-width: 640px; padding: 2px 8px 2px 16px; border-radius: 14px; }
+  .search input { padding: 12px 0; font-size: 15px; }
+  .tabs { margin-top: 14px; gap: 8px; }
+  .tabs button { padding: 8px 18px; font-size: 15px; }
+  .chips { margin-top: 10px; flex-wrap: wrap; overflow: visible; }
+  .chips button { padding: 6px 14px; font-size: 14px; }
+  .tabs button:hover, .chips button:hover { filter: brightness(1.15); }
+
+  main { max-width: 1400px; margin: 0 auto; padding: 24px 32px 48px; }
+  .count { font-size: 14px; margin-bottom: 14px; }
+
+  .grid { grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 26px 20px; }
+  .card { transition: transform .18s ease; }
+  .card:hover { transform: translateY(-4px); }
+  .card .poster { border-radius: 12px; box-shadow: 0 6px 18px rgba(0, 0, 0, .25); }
+  .card:hover .poster { box-shadow: 0 14px 30px rgba(0, 0, 0, .4); }
+  .card:hover .poster img { transform: scale(1.04); }
+  .poster img { transition: transform .3s ease; }
+  .card .title { font-size: 15px; margin-top: 8px; }
+  .card .meta { font-size: 13px; }
+  .poster .badge { font-size: 12px; padding: 2px 8px; top: 8px; left: 8px; }
+  .poster .q { left: auto; right: 8px; }
+
+  /* Hero banner */
+  .hero {
+    position: relative;
+    display: flex;
+    gap: 32px;
+    align-items: center;
+    min-height: 340px;
+    margin-bottom: 32px;
+    padding: 36px 40px;
+    border-radius: 20px;
+    overflow: hidden;
+    isolation: isolate;
+    background: var(--bg2);
+  }
+  .hero-bg {
+    position: absolute;
+    inset: -40px;
+    z-index: -2;
+    background-size: cover;
+    background-position: center;
+    filter: blur(32px) brightness(.45) saturate(1.2);
+    transform: scale(1.1);
+  }
+  .hero::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(90deg, rgba(0, 0, 0, .55), rgba(0, 0, 0, .1));
+  }
+  .hero img {
+    width: 200px;
+    aspect-ratio: 2 / 3;
+    object-fit: cover;
+    border-radius: 14px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, .5);
+    flex: none;
+  }
+  .hero-info { color: #fff; max-width: 720px; }
+  .hero-label { font-size: 13px; letter-spacing: 1.5px; text-transform: uppercase; opacity: .75; }
+  .hero h1 { margin: 8px 0 10px; font-size: 40px; line-height: 1.1; }
+  .hero .facts span { background: rgba(255, 255, 255, .16); color: #fff; font-size: 13px; padding: 3px 9px; }
+  .hero p {
+    margin: 14px 0 22px;
+    font-size: 15px;
+    opacity: .9;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .hero-actions { display: flex; gap: 12px; }
+  .hero-actions button {
+    border: 0;
+    border-radius: 12px;
+    padding: 12px 22px;
+    font-size: 15px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, .18);
+    color: #fff;
+  }
+  .hero-actions .primary { background: var(--accent); color: var(--accent-text); }
+  .hero-actions button:hover { filter: brightness(1.12); }
+
+  /* Kino oynasi — markazda katta modal */
+  .sheet-backdrop { backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); background: rgba(0, 0, 0, .6); }
+  .sheet {
+    left: 50%;
+    top: 50%;
+    right: auto;
+    bottom: auto;
+    width: min(1000px, 92vw);
+    max-height: min(88vh, 900px);
+    transform: translate(-50%, -50%);
+    border-radius: 20px;
+    padding: 28px 32px 32px;
+    animation: pop .2s ease-out;
+    box-shadow: 0 30px 80px rgba(0, 0, 0, .5);
+  }
+  @keyframes pop { from { opacity: 0; transform: translate(-50%, -48%) scale(.98); } }
+  .sheet-handle { display: none; }
+  .sheet-close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--bg2);
+    font-size: 18px;
+  }
+  .detail-head { gap: 28px; }
+  .detail-head img { width: 220px; border-radius: 14px; }
+  .detail-head h2 { font-size: 30px; margin-bottom: 12px; padding-right: 40px; }
+  .facts span { font-size: 13px; padding: 3px 9px; }
+  .desc { font-size: 15px; line-height: 1.6; }
+  .actions { grid-template-columns: 2fr 1fr 1fr 1fr; }
+  .actions .primary { grid-column: auto; }
+  .actions button { padding: 13px; font-size: 15px; }
+  .actions button:hover:not(:disabled) { filter: brightness(1.12); }
+  .player video { border-radius: 14px; }
+
+  .admin-form { max-width: 760px; margin: 0 auto; }
+  .admin-form h2 { font-size: 24px; }
+
+  .toast { bottom: 32px; font-size: 15px; }
+}
+
+/* Juda keng ekranlar */
+@media (min-width: 1600px) {
+  .top > *, main { max-width: 1600px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+}
+
+/* Telefonda yopish tugmasi kerak emas (pastga surib / Orqaga bilan yopiladi) */
+@media (max-width: 899px) {
+  .sheet-close { display: none; }
+}

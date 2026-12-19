@@ -3,11 +3,71 @@
   const initData = (tg && tg.initData) || '';
   const inTelegram = Boolean(initData);
 
+  const DESKTOP_PLATFORMS = ['tdesktop', 'macos', 'web', 'weba', 'webk', 'unigram'];
+  const isDesktop = Boolean(tg && DESKTOP_PLATFORMS.includes(tg.platform));
+  const canFullscreen = Boolean(tg && tg.isVersionAtLeast && tg.isVersionAtLeast('8.0') && tg.requestFullscreen);
+
   if (tg) {
     tg.ready();
     tg.expand();
     try { tg.setHeaderColor('bg_color'); } catch {}
+    // Telefonda pastga surilganda ilova yopilib ketmasin (ro'yxatni aylantirishga xalaqit beradi)
+    try { if (tg.isVersionAtLeast('7.7')) tg.disableVerticalSwipes(); } catch {}
   }
+
+  // ---------- fullscreen (desktop'da avtomatik) ----------
+  function updateFullscreenButton() {
+    const btn = document.getElementById('fullscreen');
+    if (!btn) return;
+    btn.hidden = !canFullscreen;
+    btn.textContent = tg && tg.isFullscreen ? '🗗' : '⛶';
+    btn.title = tg && tg.isFullscreen ? 'Fullscreen’dan chiqish' : 'Fullscreen';
+  }
+
+  let fullscreenByUser = false;
+  if (canFullscreen) {
+    tg.onEvent('fullscreenChanged', updateFullscreenButton);
+    tg.onEvent('fullscreenFailed', (event) => {
+      // Desktop'da xato bo'lsa jim o'tamiz, foydalanuvchi o'zi bossa xabar ko'rsatamiz
+      if (fullscreenByUser) toast('Fullscreen bu qurilmada ishlamadi');
+      fullscreenByUser = false;
+      console.warn('fullscreenFailed', event && event.error);
+    });
+    if (isDesktop && !tg.isFullscreen) {
+      try { tg.requestFullscreen(); } catch {}
+    }
+  }
+
+  // ---------- kino ko'rayotganda ekran o'chmasin / qulflanmasin ----------
+  // Ekran yoniq tursa, telefon uxlamaydi va Telegram fonga o'tmaydi —
+  // shuning uchun Telegram'ning avtoqulfi (passcode) ham ishga tushmaydi.
+  const keepAwake = {
+    sentinel: null,
+    wanted: false,
+    async on() {
+      this.wanted = true;
+      if (this.sentinel || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
+      try {
+        this.sentinel = await navigator.wakeLock.request('screen');
+        this.sentinel.addEventListener('release', () => { this.sentinel = null; });
+        if (!this.wanted) this.off(); // so'rov paytida video to'xtagan bo'lsa
+      } catch (error) {
+        console.warn('Wake Lock olinmadi:', error && error.message);
+      }
+    },
+    off() {
+      this.wanted = false;
+      if (this.sentinel) {
+        this.sentinel.release().catch(() => {});
+        this.sentinel = null;
+      }
+    }
+  };
+  // Ilova qayta ochilganda (masalan, boshqa oynadan qaytganda) qulfni tiklaymiz
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && keepAwake.wanted) keepAwake.on();
+  });
+  if (tg) tg.onEvent('activated', () => { if (keepAwake.wanted) keepAwake.on(); });
 
   const $ = (id) => document.getElementById(id);
   const grid = $('grid');
@@ -305,6 +365,7 @@
   let activeHls = null;
 
   function destroyPlayer() {
+    keepAwake.off();
     if (activeHls) {
       activeHls.destroy();
       activeHls = null;
@@ -401,7 +462,12 @@
     video.addEventListener('error', () => {
       if (!activeHls) next();
     });
-    video.addEventListener('playing', () => { info.textContent = ''; });
+    video.addEventListener('playing', () => {
+      info.textContent = '';
+      keepAwake.on();
+    });
+    video.addEventListener('pause', () => keepAwake.off());
+    video.addEventListener('ended', () => keepAwake.off());
     video.addEventListener('waiting', () => {
       if (!info.textContent) info.textContent = 'Yuklanmoqda...';
     });
@@ -437,6 +503,17 @@
 
   // ---------- start ----------
   async function init() {
+    updateFullscreenButton();
+    $('fullscreen').addEventListener('click', () => {
+      if (!canFullscreen) return;
+      haptic();
+      if (tg.isFullscreen) {
+        tg.exitFullscreen();
+      } else {
+        fullscreenByUser = true;
+        tg.requestFullscreen();
+      }
+    });
     loadGenres();
     if (inTelegram) {
       api('/api/favorites').then((d) => { state.favCodes = new Set(d.codes); }).catch(() => {});

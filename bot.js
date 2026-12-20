@@ -12,6 +12,7 @@ const { QUALITIES } = require('./admin');
 const { installButtonColors } = require('./button-style');
 const { syncBotProfile, OWNER } = require('./bot-profile');
 const { registerAiChat, BTN_OPEN: AI_BUTTON } = require('./ai-chat');
+const { createImageGen } = require('./image-gen');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -279,6 +280,8 @@ const aiChat = registerAiChat(bot, {
   webApp: { enabled: webAppEnabled, url: WEBAPP_URL },
   isAdmin, // adminlarga AI admin panelni ham tushuntiradi
   adminInfo, // ... va botning ichki ma'lumotlarini aytadi
+  // rasm chizish (Cloudflare Workers AI) — CF_ACCOUNT_ID va CF_AI_TOKEN bo'lsa
+  imageGen: createImageGen({ accountId: String(process.env.CF_ACCOUNT_ID || '').trim(), token: String(process.env.CF_AI_TOKEN || '').trim() }),
   menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });
 

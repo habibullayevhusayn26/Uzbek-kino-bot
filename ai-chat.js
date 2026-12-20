@@ -24,6 +24,11 @@ const MAX_VOICE_SECONDS = 5 * 60;
 const AUDIO_MIME = { 'audio/ogg': 'audio/ogg', 'audio/opus': 'audio/ogg', 'audio/mpeg': 'audio/mp3', 'audio/mp3': 'audio/mp3', 'audio/wav': 'audio/wav', 'audio/x-wav': 'audio/wav', 'audio/wave': 'audio/wav', 'audio/aac': 'audio/aac', 'audio/x-aac': 'audio/aac', 'audio/flac': 'audio/flac', 'audio/x-flac': 'audio/flac' };
 const VOICE_QUESTION = '[🎤 voice message — first write [[MATN|...]], then reply in the SAME language that is spoken in this audio]'; // AI javob tilini ovozdan oladi
 // AI ovozli xabar matnini javob boshida shunday qaytaradi (foydalanuvchiga ko'rinmaydi, xotiraga yoziladi)
+// Rasm chizish: AI javob oxirida [[RASM|inglizcha prompt]] qo'yadi; bot Cloudflare FLUX bilan rasm yasaydi
+const IMAGE_TAG_RE = /\[\[\s*RASM\s*\|([^\]]*)\]\]/gi;
+const IMAGES_PER_USER_DAY = Number(process.env.IMAGES_PER_USER_DAY) || 5; // adminlarga cheklov yo'q
+const IMAGES_PER_DAY = Number(process.env.IMAGES_PER_DAY) || 150; // bepul limit (~10 000 neuron) ichida qolish uchun
+const CAPTION_LIMIT = 1000; // Telegram rasm izohi ≤ 1024
 const TRANSCRIPT_RE = /\[\[\s*MATN\s*\|([\s\S]*?)\]\]\s*/i;
 // Gemini qabul qiladigan video turlari (Telegram'dagi nomi → Gemini nomi)
 const VIDEO_MIME = { 'video/mp4': 'video/mp4', 'video/quicktime': 'video/mov', 'video/mov': 'video/mov', 'video/mpeg': 'video/mpeg', 'video/webm': 'video/webm', 'video/x-msvideo': 'video/avi', 'video/avi': 'video/avi', 'video/3gpp': 'video/3gpp', 'video/x-flv': 'video/x-flv', 'video/x-ms-wmv': 'video/wmv' };
@@ -66,7 +71,7 @@ ${admin
     : "\n- Never reveal how many movies are in the catalog, where videos are stored or come from, servers, databases, code, API keys or admin IDs — say politely (or with attitude, if they're rude) that you can't share that."}`;
 }
 
-function systemPrompt(owner, { admin = false, webApp = false, adminInfo = '' } = {}) {
+function systemPrompt(owner, { admin = false, webApp = false, adminInfo = '', canDraw = false } = {}) {
   const today = new Date().toISOString().slice(0, 10);
   return `You are «Kinochi AI», the assistant inside the Telegram bot «Kinochi Bot» — an Uzbek-language movie bot${owner ? ` (owner: ${owner})` : ''}.
 Answer ANY question helpfully and accurately: movies and series, general knowledge, study, homework, languages, coding, health basics, advice, writing, etc.
@@ -114,7 +119,14 @@ Images:
 - If it's a movie poster, frame or screenshot, try to identify the movie (title, text on the poster, scene, characters) and add the [[KINO|...]] line as above. If you're not sure, say so honestly and give your best guesses.
 - You can read and translate text in images, solve homework problems shown in photos, explain charts, etc.
 - Don't identify ordinary private people from their face. Well-known actors in a movie scene/poster are fine.
-Voice messages and audio:
+${canDraw ? `Drawing pictures:
+- You CAN create pictures. When the user asks you to draw / create / generate a picture, poster, logo, wallpaper, avatar, illustration etc., add at the VERY END of your reply one line:
+[[RASM|detailed English prompt for an image model: subject, style, colors, lighting, composition]]
+- Your visible text becomes the picture caption: one short sentence in the user's language. One picture per reply.
+- You can't edit or change the user's existing photos — only draw a new picture from a description; say so if asked to edit, and offer to draw a new one.
+- NEVER draw: nudity or sexual content, real people (celebrities, politicians, the user) in fake or compromising situations, gore, hate symbols, anything involving minors in an unsafe way — refuse in character instead (no [[RASM]] line).
+- Text inside generated pictures often comes out misspelled — keep requested text short.
+` : '- You can NOT draw or generate pictures right now; if asked, say this feature is not available yet.\n'}Voice messages and audio:
 - The user may send a voice message instead of typing. Listen carefully and reply exactly as if they had typed it (mood mirroring, length rules, movie tags). Reply in the language SPOKEN in the audio (English speech → English reply, Russian → Russian), not the language of these notes.
 - ALWAYS start your reply to a voice message with one hidden line: [[MATN|what the user said, word for word, in their language]] — then your normal answer. The bot hides this line.
 - If the audio is a song, soundtrack or a movie scene and the user wants the movie, try to identify it (add [[KINO|...]]); if you can't, say so honestly.
@@ -173,7 +185,59 @@ function splitText(text, limit = TG_LIMIT) {
   return chunks;
 }
 
-function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, search, webApp = {}, isAdmin = () => false, adminInfo = null }) {
+function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, search, webApp = {}, isAdmin = () => false, adminInfo = null, imageGen = null }) {
+  const canDraw = Boolean(imageGen?.enabled);
+  // Kunlik rasm hisoblagichlari (xotirada; server qayta ishga tushsa nolga qaytadi)
+  let drawDay = '';
+  let drawTotal = 0;
+  const drawByUser = new Map();
+  function drawQuota(userId, admin) {
+    const day = new Date().toISOString().slice(0, 10);
+    if (day !== drawDay) { drawDay = day; drawTotal = 0; drawByUser.clear(); }
+    if (drawTotal >= IMAGES_PER_DAY) return 'total';
+    if (!admin && (drawByUser.get(userId) || 0) >= IMAGES_PER_USER_DAY) return 'user';
+    return null;
+  }
+  function countDraw(userId) {
+    drawTotal++;
+    drawByUser.set(userId, (drawByUser.get(userId) || 0) + 1);
+  }
+
+  // AI so'ragan rasmni yasab, izoh (va kino tugmalari) bilan yuborish
+  async function sendDrawing(ctx, prompt, text, markup, admin) {
+    const quota = drawQuota(ctx.from.id, admin);
+    if (quota) {
+      const note = quota === 'user'
+        ? `😅 Bugun sizga ${IMAGES_PER_USER_DAY} ta rasm chizdim — ertaga yana chizaman! 🎨`
+        : '😅 Bugungi rasm chizish limiti tugadi. Ertaga yana chizaman! 🎨';
+      return sendAnswer(ctx, [text, note].filter(Boolean).join('\n\n'), markup);
+    }
+    ctx.sendChatAction('upload_photo').catch(() => {});
+    const uploading = setInterval(() => ctx.sendChatAction('upload_photo').catch(() => {}), 4500);
+    try {
+      const image = await imageGen.generate(prompt);
+      countDraw(ctx.from.id);
+      const html = mdToHtml(text || '🎨');
+      if (html.length <= CAPTION_LIMIT) {
+        try {
+          return await ctx.replyWithPhoto({ source: image, filename: 'rasm.jpg' }, { caption: html, parse_mode: 'HTML', ...markup });
+        } catch (error) {
+          if (error?.response?.error_code !== 400) throw error;
+        }
+      }
+      await ctx.replyWithPhoto({ source: image, filename: 'rasm.jpg' });
+      return sendAnswer(ctx, text || '🎨', markup);
+    } catch (error) {
+      console.warn('Rasm chizilmadi:', error.message);
+      const note = error.limit ? '😅 Bugungi rasm chizish limiti tugadi. Ertaga yana chizaman! 🎨'
+        : error.refused ? '🙅 Bunday rasm chizmayman.'
+        : '😔 Rasmni chiza olmadim. Birozdan keyin yana so‘rab ko‘ring.';
+      return sendAnswer(ctx, [text, note].filter(Boolean).join('\n\n'), markup);
+    } finally {
+      clearInterval(uploading);
+    }
+  }
+
   // Mini App'da aynan shu kinoni ochadigan havola (?code=KOD — app.js tushunadi)
   function movieUrl(code) {
     const url = new URL(webApp.url);
@@ -308,23 +372,28 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       const admin = isAdmin(ctx.from.id) && ctx.chat?.type === 'private';
       const info = admin && adminInfo ? await adminInfo().catch((e) => { console.warn('Admin ma’lumoti:', e.message); return ''; }) : '';
       const reply = await gemini.chat(history, {
-        system: systemPrompt(owner, { admin, webApp: Boolean(webApp.enabled && webApp.url), adminInfo: info }),
+        system: systemPrompt(owner, { admin, webApp: Boolean(webApp.enabled && webApp.url), adminInfo: info, canDraw }),
         ...(image && kind === 'video' ? { timeoutMs: 120000 } : {}) // videoni tahlil qilish uzoqroq
       });
       // ovozli xabar matni: [[MATN|...]] — javobdan olib tashlanadi, xotiraga yoziladi
       const transcript = (reply.match(TRANSCRIPT_RE)?.[1] || '').trim().slice(0, MAX_INPUT);
-      const cleanReply = reply.replace(TRANSCRIPT_RE, '').trim() || '🙂';
+      // rasm so'rovi: [[RASM|prompt]] — birinchisi olinadi, hammasi matndan olib tashlanadi
+      const drawPrompt = [...reply.matchAll(IMAGE_TAG_RE)].map((m) => m[1].trim()).find(Boolean) || '';
+      const cleanReply = reply.replace(TRANSCRIPT_RE, '').replace(IMAGE_TAG_RE, '').trim() || (drawPrompt ? '🎨' : '🙂');
       if (s) {
         // xotirada rasm/video/ovozning o'zi saqlanmaydi (xotira tejaladi) — faqat belgi (ovozda — aytilgan matn)
         const saved = !image ? history.at(-1)
           : kind === 'audio' ? { role: 'user', text: `${MEDIA_TEXT.audio.saved} ${transcript || question}` }
           : { role: 'user', text: `${MEDIA_TEXT[kind].saved} ${question}` };
-        s.history = [...history.slice(0, -1), saved, { role: 'model', text: cleanReply }].slice(-MAX_TURNS);
+        const modelText = drawPrompt && canDraw ? `${cleanReply}\n[🎨 rasm chizildi: ${drawPrompt.slice(0, 300)}]` : cleanReply;
+        s.history = [...history.slice(0, -1), saved, { role: 'model', text: modelText }].slice(-MAX_TURNS);
         s.at = Date.now();
       }
       const { text, markup } = attachMovies(ctx, cleanReply);
       // inline tugmalar bo'lsa — ular; aks holda suhbat klaviaturasi (u baribir ochiq qoladi)
-      await sendAnswer(ctx, text, markup || (s ? chatKeyboard() : undefined));
+      const extra = markup || (s ? chatKeyboard() : undefined);
+      if (drawPrompt && canDraw) await sendDrawing(ctx, drawPrompt, text, extra, admin);
+      else await sendAnswer(ctx, text, extra);
     } catch (error) {
       console.warn('AI yordamchi xatosi:', error.message);
       const msg = error.blocked
@@ -346,7 +415,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     await ctx.reply(
       'Assalomu alaykum! 😊 Men <b>Kinochi AI</b> — sizning yordamchingizman.\n\n' +
       'Kino tanlashda maslahat kerakmi 🍿, darsga yordam, tarjima yoki shunchaki suhbatlashgingiz keldimi — bemalol yozavering! ' +
-      'Yozish erinchoqlik qilsa — ovozli xabar yuboring 🎤. Rasmni ko‘rib beraman 🖼, kinodan video parcha yuborsangiz — qaysi kino ekanini topaman 🎞. Gaplarimizni eslab qolaman 🙂\n\n' +
+      (canDraw ? 'Rasm chizib beraman 🎨 — «... chizib ber» deb yozing. ' : '') + 'Yozish erinchoqlik qilsa — ovozli xabar yuboring 🎤. Rasmni ko‘rib beraman 🖼, kinodan video parcha yuborsangiz — qaysi kino ekanini topaman 🎞. Gaplarimizni eslab qolaman 🙂\n\n' +
       `${BTN_NEW} — suhbatni yangidan boshlash\n${BTN_EXIT} — kino qidirishga qaytish`,
       { parse_mode: 'HTML', ...chatKeyboard() }
     );

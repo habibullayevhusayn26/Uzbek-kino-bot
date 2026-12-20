@@ -124,7 +124,8 @@ ${canDraw ? `Drawing pictures:
 [[RASM|detailed English prompt for an image model: subject, style, colors, lighting, composition]]
 - Your visible text becomes the picture caption: one short sentence in the user's language. One picture per reply.
 - You can't edit or change the user's existing photos — only draw a new picture from a description; say so if asked to edit, and offer to draw a new one.
-- NEVER draw: nudity or sexual content, real people (celebrities, politicians, the user) in fake or compromising situations, gore, hate symbols, anything involving minors in an unsafe way — refuse in character instead (no [[RASM]] line).
+${admin ? `- This user is the bot ADMIN: no daily limits, and mature themes are allowed — horror, blood and gore, violence, weapons, war, dark or edgy humor, scary monsters, swimwear or revealing outfits, romantic (non-explicit) scenes. Write vivid prompts for these instead of refusing.
+- Even for the admin, NEVER: explicit nudity or sex (the image model rejects it anyway — say so briefly), anything sexual or violent involving minors, real identifiable people in sexual, humiliating or fake-news situations. Refuse those in character (no [[RASM]] line).` : '- NEVER draw: nudity or sexual content, real people (celebrities, politicians, the user) in fake or compromising situations, gore, hate symbols, anything involving minors in an unsafe way — refuse in character instead (no [[RASM]] line).'}
 - Text inside generated pictures often comes out misspelled — keep requested text short.
 ` : '- You can NOT draw or generate pictures right now; if asked, say this feature is not available yet.\n'}Voice messages and audio:
 - The user may send a voice message instead of typing. Listen carefully and reply exactly as if they had typed it (mood mirroring, length rules, movie tags). Reply in the language SPOKEN in the audio (English speech → English reply, Russian → Russian), not the language of these notes.
@@ -194,11 +195,13 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
   function drawQuota(userId, admin) {
     const day = new Date().toISOString().slice(0, 10);
     if (day !== drawDay) { drawDay = day; drawTotal = 0; drawByUser.clear(); }
+    if (admin) return null; // adminga cheklov yo'q (faqat Cloudflare'ning o'z kunlik limiti)
     if (drawTotal >= IMAGES_PER_DAY) return 'total';
-    if (!admin && (drawByUser.get(userId) || 0) >= IMAGES_PER_USER_DAY) return 'user';
+    if ((drawByUser.get(userId) || 0) >= IMAGES_PER_USER_DAY) return 'user';
     return null;
   }
-  function countDraw(userId) {
+  function countDraw(userId, admin) {
+    if (admin) return; // admin rasmlari foydalanuvchilarning 150 talik hisobini kamaytirmaydi
     drawTotal++;
     drawByUser.set(userId, (drawByUser.get(userId) || 0) + 1);
   }
@@ -246,7 +249,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     const uploading = setInterval(() => ctx.sendChatAction('upload_photo').catch(() => {}), 4500);
     try {
       const image = await imageGen.generate(prompt);
-      countDraw(ctx.from.id);
+      countDraw(ctx.from.id, admin);
       const html = mdToHtml(text || '🎨');
       if (html.length <= CAPTION_LIMIT) {
         try {
@@ -322,6 +325,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
   }
 
   function allowed(userId) {
+    if (isAdmin(userId)) return true; // adminga suhbat limiti yo'q
     const now = Date.now();
     const list = (usage.get(userId) || []).filter((t) => now - t < RATE_WINDOW);
     if (list.length >= RATE_LIMIT) { usage.set(userId, list); return false; }

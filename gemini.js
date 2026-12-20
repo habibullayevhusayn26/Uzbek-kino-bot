@@ -218,6 +218,11 @@ function createGemini({ apiKey, apiKeys = [], model, onUsageChange = null }) {
       }
       const parts = data.candidates?.[0]?.content?.parts || [];
       const text = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+      const stopReason = String(data.candidates?.[0]?.finishReason || '');
+      if (text.trim() && /SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(stopReason)) {
+        const reason = stopReason;
+        throw Object.assign(new Error(`Gemini javobni yarmida to‘xtatdi: ${reason}`), { status: 451, blocked: true, partial: text });
+      }
       if (!text) {
         // xavfsizlik filtri to'xtatgan bo'lsa — boshqa model ham yordam bermaydi, alohida belgilaymiz
         const reason = data.promptFeedback?.blockReason || data.candidates?.[0]?.finishReason;
@@ -304,10 +309,10 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'minimal' } },
     { temperature: 0.7, maxOutputTokens: 4096 }
   ];
-  // relaxed: faqat admin shaxsiy chati — Gemini filtrlarining rasmiy eng yumshoq darajasi
+  // relaxed: faqat admin shaxsiy chati — Gemini'ning sozlanadigan filtrlari o'chiriladi
   // (flirt/ishqiy gaplar bekorga to'xtatilmasin; juda ochiq-oydin narsani Gemini baribir to'xtatadi)
   const RELAXED_SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_DANGEROUS_CONTENT']
-    .map((category) => ({ category, threshold: 'BLOCK_ONLY_HIGH' }));
+    .map((category) => ({ category, threshold: 'OFF' })); // sozlanadigan filtrlar o'chiq (Google'ning o'zgarmas himoyasi baribir ishlaydi)
 
   async function chat(history, { system, timeoutMs = CHAT_TIMEOUT_MS, relaxed = false } = {}) {
     // m.image = { mimeType, data (base64) } — Gemini rasmni ham ko'radi
@@ -363,8 +368,8 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
         while ((nl = buffer.indexOf('\n')) >= 0) { handle(buffer.slice(0, nl).trim()); buffer = buffer.slice(nl + 1); }
       }
       handle(buffer.trim());
-      // filtr javobni yarmida to'xtatgan bo'lsa — uzilgan joyiga «…»
-      if (text.trim() && /SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(String(reason))) return `${text.trimEnd()}…`;
+      // filtr javobni yarmida to'xtatgan bo'lsa — chala matn bilan xato (AI chat qayta yozdiradi)
+      if (text.trim() && /SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(String(reason))) throw Object.assign(new Error(`Gemini javobni yarmida to‘xtatdi: ${reason}`), { status: 451, blocked: true, partial: text });
       if (!text.trim()) {
         if (/SAFETY|PROHIBITED|BLOCKLIST|SPII|OTHER/.test(String(reason))) throw Object.assign(new Error(`Gemini javobni to‘xtatdi: ${reason}`), { status: 451, blocked: true });
         throw Object.assign(new Error('Gemini bo‘sh javob qaytardi'), { status: 502 });

@@ -148,7 +148,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     return result;
   }
 
-  // Erkin suhbat (AI yordamchi): history = [{ role: 'user'|'model', text }], oddiy matn qaytaradi
+  // Erkin suhbat (AI yordamchi): history = [{ role: 'user'|'model', text, image? }], oddiy matn qaytaradi
   const chatConfigs = [
     { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'low' } },
     { temperature: 0.7, maxOutputTokens: 4096 }
@@ -156,7 +156,14 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
   let chatModel = null;
   let chatConfig = null;
   async function chat(history, { system, timeoutMs = CHAT_TIMEOUT_MS } = {}) {
-    const contents = history.map((m) => ({ role: m.role === 'model' ? 'model' : 'user', parts: [{ text: String(m.text) }] }));
+    // m.image = { mimeType, data (base64) } — Gemini rasmni ham ko'radi
+    const contents = history.map((m) => ({
+      role: m.role === 'model' ? 'model' : 'user',
+      parts: [
+        ...(m.image ? [{ inlineData: { mimeType: m.image.mimeType, data: m.image.data } }] : []),
+        { text: String(m.text) }
+      ]
+    }));
     const modelList = chatModel ? [chatModel, ...models.filter((m) => m !== chatModel)] : models;
     let lastError;
     for (const modelName of modelList) {

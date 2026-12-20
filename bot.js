@@ -236,6 +236,8 @@ const aiChat = registerAiChat(bot, {
   gemini,
   mainKeyboard,
   owner: OWNER,
+  search, // AI tavsiya qilgan kinolarni katalogdan topish
+  webApp: { enabled: webAppEnabled, url: WEBAPP_URL },
   menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });
 

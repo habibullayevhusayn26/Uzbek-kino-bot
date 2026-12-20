@@ -10,6 +10,7 @@ const { createAliasWorker } = require('./aliases');
 const { registerAdminPanel } = require('./bot-admin');
 const { QUALITIES } = require('./admin');
 const { installButtonColors } = require('./button-style');
+const { syncBotProfile } = require('./bot-profile');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -417,6 +418,9 @@ async function main() {
       menuButton: { type: 'web_app', text: '🎬 Kinolar', web_app: { url: WEBAPP_URL } }
     }).catch((error) => console.warn('Menu tugmasini o‘rnatib bo‘lmadi:', error.message));
   }
+
+  // Nom, bio va tavsifni avtomatik tekshirib, farq qilsa qayta yozadi (fonda)
+  if (process.env.BOT_PROFILE !== 'off') syncBotProfile(bot.telegram).catch(() => {});
 
   const ready = () => {
     console.log(`Kino bot ishga tushdi (${BOT_MODE}). ${movies.length} ta kino yuklandi (${storage.kind}).`);

@@ -11,7 +11,7 @@ const CACHE_MAX = 2000;
 const RATE_LIMIT = 20; // bir foydalanuvchi uchun daqiqasiga AI so'rovlar
 const STRONG = 650; // lokal natija shu balldan yuqori bo'lsa — aniq topilgan
 
-function createAiSearch({ search, gemini, getGenres, findByCode }) {
+function createAiSearch({ search, gemini, getGenres, findByCode, store = null }) {
   const cache = new Map(); // normalized query -> { expires, value }
   const inflight = new Map(); // bir xil so'rov parallel kelsa — bitta Gemini chaqiruvi
   const rate = new Map();
@@ -120,7 +120,12 @@ function createAiSearch({ search, gemini, getGenres, findByCode }) {
     if (!rateOk(userKey)) return localResult({ aiError: 'Juda ko‘p so‘rov. Bir daqiqadan keyin urinib ko‘ring.' });
 
     const job = (async () => {
-      const analysis = await gemini.analyze(text, getGenres());
+      // avval bazadagi saqlangan tahlil (server qayta ishga tushsa ham), bo'lmasa — Gemini
+      let analysis = await Promise.resolve(store?.get(key)).catch(() => null);
+      if (!analysis?.intent) {
+        analysis = await gemini.analyze(text, getGenres());
+        Promise.resolve(store?.set(key, analysis)).catch(() => {});
+      }
       let codes = rankWithAnalysis(text, analysis, local, limit);
       if (!codes.length) {
         // aniq nom so'ralgan bo'lsa — faqat yetarlicha mos lokal natijalar (tasodifiy shovqin emas)

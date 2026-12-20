@@ -16,6 +16,9 @@ const MOVIES_JSON = path.join(__dirname, 'movies.json');
 const FAVORITES_JSON = path.join(__dirname, 'favorites.json');
 // Bot sozlamalari (masalan, admin panelda qo'shilgan Gemini kalitlari) — .gitignore'da, maxfiy
 const SETTINGS_JSON = path.join(__dirname, 'settings.json');
+// Kalit-qiymat ombori (AI xotirasi, AI qidiruv keshi) — lokal rejimda; .gitignore'da
+const KV_JSON = path.join(__dirname, 'kv.json');
+const kvId = (ns, id) => `${ns}:${id}`;
 
 function normalizeMovie(movie) {
   const { _id, _localIndex, ...rest } = movie;
@@ -41,6 +44,7 @@ function createMongoStorage({ uri, dbName }) {
   let usersCol;
   let postersCol;
   let settingsCol;
+  let kvCol;
 
   async function init() {
     await client.connect();
@@ -50,13 +54,15 @@ function createMongoStorage({ uri, dbName }) {
     usersCol = db.collection('users');
     postersCol = db.collection('posters');
     settingsCol = db.collection('settings');
+    kvCol = db.collection('kv');
 
     await Promise.all([
       moviesCol.createIndex({ code: 1 }, { unique: true }),
       moviesCol.createIndex({ createdTime: -1 }),
       favoritesCol.createIndex({ userId: 1, code: 1 }, { unique: true }),
       favoritesCol.createIndex({ userId: 1, createdAt: 1 }),
-      usersCol.createIndex({ userId: 1 }, { unique: true })
+      usersCol.createIndex({ userId: 1 }, { unique: true }),
+      kvCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }) // muddati o'tganlar o'zi o'chadi
     ]);
 
     await importFromJsonIfEmpty();
@@ -115,6 +121,17 @@ function createMongoStorage({ uri, dbName }) {
     },
     async setSetting(key, value) {
       await settingsCol.updateOne({ _id: String(key) }, { $set: { value, updatedAt: new Date() } }, { upsert: true });
+    },
+    // ttlMs — ixtiyoriy: shuncha vaqtdan keyin o'chadi; value === null — o'chirish
+    async kvGet(ns, id) {
+      const doc = await kvCol.findOne({ _id: kvId(ns, id) });
+      if (!doc || (doc.expiresAt && doc.expiresAt < new Date())) return undefined;
+      return doc.value;
+    },
+    async kvSet(ns, id, value, ttlMs = 0) {
+      if (value === null) return void (await kvCol.deleteOne({ _id: kvId(ns, id) }));
+      const $set = { value, updatedAt: new Date(), ...(ttlMs ? { expiresAt: new Date(Date.now() + ttlMs) } : {}) };
+      await kvCol.updateOne({ _id: kvId(ns, id) }, { $set, ...(ttlMs ? {} : { $unset: { expiresAt: '' } }) }, { upsert: true });
     },
     init,
     async loadMovies() {
@@ -194,6 +211,7 @@ function createJsonStorage() {
   let movies = [];
   let favorites = {};
   let settings = {};
+  let kv = {};
   const users = new Map();
   let queue = Promise.resolve();
 
@@ -214,6 +232,17 @@ function createJsonStorage() {
       movies = readJson(MOVIES_JSON, []).map(normalizeMovie);
       favorites = readJson(FAVORITES_JSON, {});
       settings = readJson(SETTINGS_JSON, {});
+      kv = readJson(KV_JSON, {});
+    },
+    async kvGet(ns, id) {
+      const doc = kv[kvId(ns, id)];
+      if (!doc || (doc.expiresAt && doc.expiresAt < Date.now())) return undefined;
+      return doc.value;
+    },
+    async kvSet(ns, id, value, ttlMs = 0) {
+      if (value === null) delete kv[kvId(ns, id)];
+      else kv[kvId(ns, id)] = { value, ...(ttlMs ? { expiresAt: Date.now() + ttlMs } : {}) };
+      await writeAtomic(KV_JSON, kv);
     },
     async getSetting(key) {
       return settings[String(key)];

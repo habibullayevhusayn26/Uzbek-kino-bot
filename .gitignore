@@ -3,3 +3,4 @@ node_modules/
 favorites.json
 *.tmp
 settings.json
+kv.json

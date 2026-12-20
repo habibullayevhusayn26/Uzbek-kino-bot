@@ -154,7 +154,15 @@ const aiKeys = {
     return true;
   }
 };
-const aiSearch = createAiSearch({ search, gemini, getGenres, findByCode });
+// AI qidiruv tahlillari bazada 14 kun saqlanadi — bir xil so'rov uchun Gemini qayta chaqirilmaydi (limit tejaladi)
+const queryId = (q) => require('crypto').createHash('sha1').update(q).digest('hex').slice(0, 20);
+const aiSearch = createAiSearch({
+  search, gemini, getGenres, findByCode,
+  store: {
+    get: (q) => storage.kvGet?.('aiq', queryId(q)),
+    set: (q, value) => storage.kvSet?.('aiq', queryId(q), value, 14 * 86400000)
+  }
+});
 
 function getGenres() {
   const genres = new Map();
@@ -227,6 +235,7 @@ function listKeyboard(items, page, prefix, totalPages) {
 
 // ctx bo'lmagan joydan ham (Mini App API) kino yuborish uchun
 function sendMovieTo(telegram, chatId, movie) {
+  aiChat.noteWatched?.(chatId, movie); // AI shaxsiy tavsiyalar uchun
   const url = candidateUrls(movie)[0];
   const keyboard = movieKeyboard(movie, { admin: isAdmin(chatId) }); // shaxsiy chatda chatId = foydalanuvchi ID
   const textOptions = { parse_mode: 'HTML', ...keyboard };
@@ -366,6 +375,9 @@ const aiChat = registerAiChat(bot, {
   adminInfo, // ... va botning ichki ma'lumotlarini aytadi
   // rasm chizish (Cloudflare Workers AI) — CF_ACCOUNT_ID va CF_AI_TOKEN bo'lsa
   publicUrl: BOT_MODE === 'webhook' ? PUBLIC_URL : '', // guest mode'da chizilgan rasm shu manzildan beriladi
+  storage, // uzoq muddatli xotira: ism, xarakter, iltimoslar, suhbat (server qayta ishga tushsa ham)
+  // sevimlilar — shaxsiy tavsiyalar uchun
+  getUserMovies: async (userId) => (await storage.getFavorites(userId)).map(findByCode).filter(Boolean).slice(-15).map((m) => `${m.title}${m.year ? ` (${m.year})` : ''}`),
   imageGen: createImageGen({ accountId: String(process.env.CF_ACCOUNT_ID || '').trim(), token: String(process.env.CF_AI_TOKEN || '').trim() }),
   menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });

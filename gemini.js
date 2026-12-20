@@ -24,6 +24,10 @@ function extractJson(text) {
 // Qidiruv (oddiy JSON vazifa, kuniga ko'p so'rov) — tez va alohida limitli modeldan boshlanadi,
 // shunda asosiy modelning kunlik limiti AI suhbat uchun qoladi
 const SEARCH_MODEL = process.env.GEMINI_SEARCH_MODEL || 'gemini-3.1-flash-lite';
+// Ovozli javob (matn → nutq). Javob WAV (24 kHz, 16-bit, mono) bo'lib keladi
+const TTS_MODELS = String(process.env.GEMINI_TTS_MODELS || 'gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts,gemini-2.5-flash-preview-tts').split(/[,\s]+/).filter(Boolean);
+const TTS_VOICE = process.env.GEMINI_TTS_VOICE || 'Kore';
+const TTS_TIMEOUT_MS = 30000;
 
 // 429 xabaridan qancha kutish kerakligini aniqlash ("Please retry in 16h54m30.6s" yoki retryDelay "42s")
 function retryAfterMs(error) {
@@ -88,8 +92,8 @@ function createGemini({ apiKey, apiKeys = [], model, onUsageChange = null }) {
   }
   const allLimited = () => Object.assign(new Error('Barcha Gemini kalit/modellarining limiti tugagan'), { status: 429 });
   // Tartib: avval eng yaxshi model BARCHA kalitlarda, keyin keyingi model (sifat iloji boricha saqlanadi)
-  function slots(prefer) {
-    const order = prefer ? [prefer, ...models.filter((m) => m !== prefer)] : models;
+  function slots(prefer, modelList = models) {
+    const order = prefer ? [prefer, ...modelList.filter((m) => m !== prefer)] : modelList;
     const list = [];
     for (const m of order) for (const key of keys) if (!limited(key, m)) list.push({ model: m, key });
     return list;
@@ -97,9 +101,9 @@ function createGemini({ apiKey, apiKeys = [], model, onUsageChange = null }) {
   // har bir model uchun ishlagan sozlama alohida eslab qolinadi (masalan, ba'zi modellar 'minimal' fikrlashni qabul qilmaydi)
   const modelConfig = new Map();
 
-  async function run(kind, configs, exec, prefer) {
+  async function run(kind, configs, exec, prefer, modelList) {
     if (!keys.length) throw Object.assign(new Error('Gemini API kaliti qo‘shilmagan'), { status: 503, noKeys: true });
-    const list = slots(prefer);
+    const list = slots(prefer, modelList);
     if (!list.length) throw allLimited(); // tarmoqqa chiqmasdan — darhol (qidiruv lokal natija beradi)
     let lastError;
     for (const { model: m, key } of list) {
@@ -316,11 +320,102 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     });
   }
 
+  // Oqimli suhbat: javob yozilayotganda onText(hozirgacha yozilgan matn) chaqiriladi
+  async function callStream(modelName, body, timeoutMs, key, onText) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${API_BASE}/models/${encodeURIComponent(modelName)}:streamGenerateContent?alt=sse`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        const error = new Error((Array.isArray(data) ? data[0] : data).error?.message || `Gemini HTTP ${res.status}`);
+        error.status = res.status;
+        error.retryDelay = ((Array.isArray(data) ? data[0] : data).error?.details || []).find((d) => d.retryDelay)?.retryDelay;
+        throw error;
+      }
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let text = '';
+      let reason = '';
+      const handle = (line) => {
+        if (!line.startsWith('data:')) return;
+        let chunk;
+        try { chunk = JSON.parse(line.slice(5)); } catch { return; }
+        const parts = chunk.candidates?.[0]?.content?.parts || [];
+        const add = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+        reason = chunk.promptFeedback?.blockReason || chunk.candidates?.[0]?.finishReason || reason;
+        if (add) { text += add; onText?.(text); }
+      };
+      for await (const piece of res.body) {
+        buffer += decoder.decode(piece, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf('\n')) >= 0) { handle(buffer.slice(0, nl).trim()); buffer = buffer.slice(nl + 1); }
+      }
+      handle(buffer.trim());
+      if (!text.trim()) {
+        if (/SAFETY|PROHIBITED|BLOCKLIST|SPII|OTHER/.test(String(reason))) throw Object.assign(new Error(`Gemini javobni to‘xtatdi: ${reason}`), { status: 451, blocked: true });
+        throw Object.assign(new Error('Gemini bo‘sh javob qaytardi'), { status: 502 });
+      }
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function chatStream(history, { system, timeoutMs = CHAT_TIMEOUT_MS, onText } = {}) {
+    const contents = history.map((m) => ({
+      role: m.role === 'model' ? 'model' : 'user',
+      parts: [
+        ...(m.image ? [{ inlineData: { mimeType: m.image.mimeType, data: m.image.data } }] : []),
+        { text: String(m.text) }
+      ]
+    }));
+    return run('chat', chatConfigs, async (m, key, config) => {
+      const body = { contents, generationConfig: config };
+      if (system) body.systemInstruction = { parts: [{ text: system }] };
+      return (await callStream(m, body, timeoutMs, key, onText)).trim();
+    });
+  }
+
+  // Matnni ovozga aylantirish: { mimeType, data: Buffer } (WAV yoki PCM)
+  async function speak(text, { voice = TTS_VOICE } = {}) {
+    const ttsConfig = { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } };
+    return run('tts', [ttsConfig], async (m, key, config) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), TTS_TIMEOUT_MS);
+      try {
+        const res = await fetch(`${API_BASE}/models/${encodeURIComponent(m)}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: config }),
+          signal: controller.signal
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const error = new Error(data.error?.message || `Gemini TTS HTTP ${res.status}`);
+          error.status = res.status;
+          error.retryDelay = (data.error?.details || []).find((d) => d.retryDelay)?.retryDelay;
+          throw error;
+        }
+        const part = (data.candidates?.[0]?.content?.parts || []).find((p) => p.inlineData?.data);
+        if (!part) throw Object.assign(new Error('Gemini TTS ovoz qaytarmadi'), { status: 502 });
+        return { mimeType: String(part.inlineData.mimeType || ''), data: Buffer.from(part.inlineData.data, 'base64') };
+      } finally {
+        clearTimeout(timer);
+      }
+    }, null, TTS_MODELS);
+  }
+
   // Qisqa JSON savol (masalan, foydalanuvchi maqsadini aniqlash)
   const askJson = (prompt, options) => ask(prompt, options);
 
   return {
-    analyze, generateAliases, chat, askJson, status, keyStatus, setKeys, checkKey, exportUsage, importUsage,
+    analyze, generateAliases, chat, chatStream, speak, askJson, status, keyStatus, setKeys, checkKey, exportUsage, importUsage,
     get keyCount() { return keys.length; },
     get enabled() { return keys.length > 0; },
     get model() { return lastModel || models[0]; }

@@ -238,6 +238,7 @@ const aiChat = registerAiChat(bot, {
   owner: OWNER,
   search, // AI tavsiya qilgan kinolarni katalogdan topish
   webApp: { enabled: webAppEnabled, url: WEBAPP_URL },
+  isAdmin, // adminlarga AI admin panelni ham tushuntiradi
   menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });
 

@@ -55,7 +55,14 @@ function createGemini({ apiKey, model }) {
       }
       const parts = data.candidates?.[0]?.content?.parts || [];
       const text = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
-      if (!text) throw Object.assign(new Error('Gemini bo‘sh javob qaytardi'), { status: 502 });
+      if (!text) {
+        // xavfsizlik filtri to'xtatgan bo'lsa — boshqa model ham yordam bermaydi, alohida belgilaymiz
+        const reason = data.promptFeedback?.blockReason || data.candidates?.[0]?.finishReason;
+        if (/SAFETY|PROHIBITED|BLOCKLIST|SPII|OTHER/.test(String(reason || ''))) {
+          throw Object.assign(new Error(`Gemini javobni to‘xtatdi: ${reason}`), { status: 451, blocked: true });
+        }
+        throw Object.assign(new Error('Gemini bo‘sh javob qaytardi'), { status: 502 });
+      }
       return text;
     } finally {
       clearTimeout(timer);

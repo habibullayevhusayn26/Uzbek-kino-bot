@@ -397,7 +397,8 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
   }
 
   // Matnni ovozga aylantirish: { mimeType, data: Buffer } (WAV yoki PCM)
-  async function speak(text, { voice = TTS_VOICE } = {}) {
+  // prefer: avval shu TTS modeli (masalan, [whispers]/[laughs] teglarini aniq bajaradigani)
+  async function speak(text, { voice = TTS_VOICE, prefer = null } = {}) {
     const ttsConfig = { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } };
     // ovoz har so'rovda o'zi (run() modelning 'ishlagan sozlamasini' eslab qoladi — ovoz unga kirmasin)
     return run('tts', [{}], async (m, key) => {
@@ -423,7 +424,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
       } finally {
         clearTimeout(timer);
       }
-    }, null, TTS_MODELS);
+    }, prefer, TTS_MODELS);
   }
 
   // Qisqa JSON savol (masalan, foydalanuvchi maqsadini aniqlash)

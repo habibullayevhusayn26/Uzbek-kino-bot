@@ -1,6 +1,10 @@
 // Lokal qidiruv + Gemini AI. AI faqat BITTA tez chaqiruv qiladi (so'rovni tushunish),
 // natijalar lokal indeksdan olinadi — shuning uchun faqat bazadagi kinolar qaytadi.
 const { normalize } = require('./search');
+const { yearBonus } = require('./catalog-match');
+
+// AI yilni faqat aniq BITTA kino so'ralganda aytadi (seriyaga — null). Shunda yili ishonchli va
+// 3+ yil farq qiladigan kino boshqa kino hisoblanadi ("Inception" 2010 ≠ "Yangi ibtido / Начало" 2019).
 
 const CACHE_TTL = 12 * 60 * 60 * 1000;
 const CACHE_MAX = 2000;
@@ -38,16 +42,41 @@ function createAiSearch({ search, gemini, getGenres, findByCode }) {
       if (!prev || score > prev.score) scores.set(movie.code, { movie, score });
     };
 
-    // 1) AI aytgan nomlar — birinchi nom eng ehtimolli
+    // 1) AI aytgan nomlar (birinchisi eng ehtimolli) + 2) foydalanuvchi aynan yozgani (lokal).
+    // AI aniq bitta kino uchun yilini ham aytadi: bir xil/o'xshash nomli kinolar orasidan yili mosi oldinga chiqadi
+    // ("Inception" → "Начало" muqobil nomi ko'p kinoda bor, lekin 2010 yilgisi bitta).
+    const titleIntent = analysis.intent === 'title' && analysis.titles.length > 0;
+    const candidates = []; // { movie, base, bonus }
     analysis.titles.forEach((title, i) => {
       const weight = 1 - i * 0.06;
-      for (const r of search.search(title, { limit: 12, minScore: 300 })) bump(r.movie, (r.score + 400) * weight);
+      for (const r of search.search(title, { limit: 12, minScore: 300 })) {
+        const bonus = yearBonus(r.movie.year, analysis.year);
+        // nom qisman mos: yil ham mos bo'lishi va nom yetarlicha o'xshash bo'lishi shart ("3 idiots" ≠ "Forsaj 3")
+        if (r.score < STRONG && (!analysis.year || bonus === null || bonus < 150 || r.score < 450)) continue;
+        candidates.push({ movie: r.movie, base: (Math.min(r.score, 1000) + 400) * weight, bonus, weight });
+      }
     });
-    // 2) Lokal natijalar (foydalanuvchi aynan yozgani)
-    for (const r of local) bump(r.movie, r.score >= STRONG ? r.score + 400 : r.score * 0.8);
-    // 3) Janr / yil / kalit so'zlar (tavsif bo'yicha qidiruv, "browse")
-    const filtered = search.filterSearch(analysis, analysis.intent === 'browse' ? 40 : 15);
-    for (const r of filtered) bump(r.movie, analysis.intent === 'browse' ? 300 + r.score : 120 + r.score / 4);
+    for (const r of local) {
+      const bonus = analysis.year ? yearBonus(r.movie.year, analysis.year) : 0;
+      if (r.score >= STRONG) candidates.push({ movie: r.movie, base: Math.min(r.score, 1000) + 400, bonus, weight: 1 });
+      else if (!titleIntent) candidates.push({ movie: r.movie, base: r.score * 0.8, bonus: Math.min(bonus ?? -300, 0), weight: 0 });
+    }
+    // Yili mos nomzod bor bo'lsa — yili keskin farq qiladiganlar boshqa kino (tashlanadi).
+    // Yo'q bo'lsa (katalogda yil xato yozilgan bo'lishi mumkin) — qoladi, lekin pastroqda.
+    const hasGoodYear = candidates.some((c) => c.bonus !== null && c.bonus >= 150);
+    let titleHits = 0;
+    for (const c of candidates) {
+      if (c.bonus === null && hasGoodYear) continue;
+      if (c.weight) titleHits++;
+      bump(c.movie, c.base + (c.bonus ?? -300) * (c.weight || 1));
+    }
+    // 3) Janr / yil / kalit so'zlar (tavsif bo'yicha qidiruv, "browse").
+    // Aniq nom so'ralgan bo'lsa va topilgan bo'lsa — tasodifiy "shovqin" qo'shilmaydi
+    // Aniq nom so'ralib, u katalogda topilmasa ham — tasodifiy kinolar o'rniga "topilmadi"
+    if (analysis.intent !== 'title') {
+      const filtered = search.filterSearch(analysis, analysis.intent === 'browse' ? 40 : 15);
+      for (const r of filtered) bump(r.movie, analysis.intent === 'browse' ? 300 + r.score : 120 + r.score / 4);
+    }
 
     let list = [...scores.values()];
     // Yil oralig'i so'ralgan bo'lsa — mos kelmaganlarni pastga
@@ -59,6 +88,9 @@ function createAiSearch({ search, gemini, getGenres, findByCode }) {
       });
     }
     list.sort((a, b) => b.score - a.score || (Number(b.movie.rating) || 0) - (Number(a.movie.rating) || 0));
+    // Aniq topilgan kino bo'lsa — undan ancha kuchsiz natijalarni olib tashlaymiz
+    const top = list[0]?.score || 0;
+    if (titleHits && top >= 1300) list = list.filter((r) => r.score >= top * 0.55);
     return list.slice(0, limit).map((r) => r.movie.code);
   }
 
@@ -90,7 +122,11 @@ function createAiSearch({ search, gemini, getGenres, findByCode }) {
     const job = (async () => {
       const analysis = await gemini.analyze(text, getGenres());
       let codes = rankWithAnalysis(text, analysis, local, limit);
-      if (!codes.length) codes = local.slice(0, limit).map((r) => r.movie.code);
+      if (!codes.length) {
+        // aniq nom so'ralgan bo'lsa — faqat yetarlicha mos lokal natijalar (tasodifiy shovqin emas)
+        const pool = analysis.intent === 'title' ? local.filter((r) => r.score >= 450) : local;
+        codes = pool.slice(0, limit).map((r) => r.movie.code);
+      }
       const note = analysis.titles.length
         ? `“${analysis.titles.slice(0, 2).join('” / “')}”`
         : analysis.genres.length ? analysis.genres.join(', ') : '';

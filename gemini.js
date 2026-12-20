@@ -12,6 +12,8 @@ function extractJson(text) {
   try {
     return JSON.parse(cleaned);
   } catch {
+    // Model ba'zan noto'g'ri escape yozadi (masalan \' yoki \x) — tuzatib qayta urinamiz
+    try { return JSON.parse(cleaned.replace(/\\(?!["\\/bfnrtu])/g, '')); } catch { /* quyida */ }
     const start = cleaned.indexOf('{');
     const end = cleaned.lastIndexOf('}');
     if (start >= 0 && end > start) return JSON.parse(cleaned.slice(start, end + 1));
@@ -74,7 +76,7 @@ function createGemini({ apiKey, model }) {
           return result;
         } catch (error) {
           lastError = error;
-          if (error.status === 404) break; // model yo'q — keyingi modelga
+          if (error.status === 404 || error.status >= 500) break; // model yo'q yoki band (5xx) — keyingi modelga
           if (error.status === 400) continue; // sozlama qabul qilinmadi — soddaroq sozlama
           if (error.status === 401 || error.status === 403) throw error; // kalit noto'g'ri
           if (error.status === 429) throw error; // limit — boshqa model ham yordam bermaydi
@@ -90,8 +92,9 @@ function createGemini({ apiKey, model }) {
     const prompt = `Uzbek movie catalog search. Query may be Uzbek (Latin/Cyrillic), Russian, English, with typos, or a plot description.
 Genres: ${JSON.stringify(genres)}
 Query: ${JSON.stringify(query)}
-Return JSON: {"titles":[...],"keywords":[...],"genres":[...],"yearFrom":null,"yearTo":null,"intent":"title|describe|browse"}
+Return JSON: {"titles":[...],"year":null,"keywords":[...],"genres":[...],"yearFrom":null,"yearTo":null,"intent":"title|describe|browse"}
 - titles: up to 6 titles of the movie(s) meant: Uzbek title as Uzbek dubbing sites write it (e.g. Qasoskorlar, O'rgimchak odam, Temir odam, Forsaj, Garri Potter, Titanik), original English title, Russian title. Fix typos. If plot/actor/character is described, name the actual movie(s). [] if only genre/mood/year.
+- year: original release year of the movie meant by titles[0] (e.g. Inception → 2010) — ONLY if the query clearly means one specific movie. null for a franchise/series ("harry potter", "forsaj"), if unknown, or if titles is empty.
 - keywords: up to 6 Uzbek Latin single words likely in the description.
 - genres: only from the list above.`;
     const out = await ask(prompt, { maxOutputTokens: 400 });
@@ -102,6 +105,7 @@ Return JSON: {"titles":[...],"keywords":[...],"genres":[...],"yearFrom":null,"ye
       titles: arr(out.titles, 6),
       keywords: arr(out.keywords, 6),
       genres: arr(out.genres, 4).filter((g) => genreSet.has(g)),
+      year: year(out.year),
       yearFrom: year(out.yearFrom),
       yearTo: year(out.yearTo),
       intent: ['title', 'describe', 'browse'].includes(out.intent) ? out.intent : 'title'
@@ -109,19 +113,22 @@ Return JSON: {"titles":[...],"keywords":[...],"genres":[...],"yearFrom":null,"ye
   }
 
   // Kinolar uchun muqobil nomlar (inglizcha, ruscha, boshqa yozilishlar) — fonda, bir marta
-  async function generateAliases(movies) {
+  async function generateAliases(movies, { detailed = false } = {}) {
     const list = movies.map((m) => ({
       id: m.code,
       t: m.title,
       y: m.year || null,
-      d: String(m.description || '').replace(/\s+/g, ' ').slice(0, 120)
+      ...(detailed && m.genre ? { g: m.genre } : {}),
+      d: String(m.description || '').replace(/\s+/g, ' ').slice(0, detailed ? 320 : 120)
     }));
     const prompt = `These are movies from an Uzbek movie catalog (titles are Uzbek translations, sometimes "Uzbek / alternative").
 For each movie give other names people may type when searching for it:
 - the original title (usually English; for Indian/Korean/Turkish films the original Latin title),
 - the Russian title in Cyrillic,
 - common alternative Latin spellings (e.g. "Garri Potter" / "Harry Potter", "Forsaj" / "Forsazh").
-Max 5 names per movie. Only names you are confident about — if unsure (e.g. a local Uzbek film), return []. Do not repeat the given title.
+Max 5 names per movie. Only names you are confident about — if unsure (e.g. a local Uzbek film), return []. Do not repeat the given title.${detailed ? `
+The Uzbek titles are often loose translations (e.g. "Muqaddima / Boshlanish" = Inception), so identify each movie mainly from its plot description (character names, setting), year and genre. Note: year may be wrong (upload year, e.g. ${new Date().getFullYear()}) — trust the plot.
+Return an item for EVERY id, with "a":[] when you can't identify it.` : ''}
 Movies:
 ${list.map((m) => JSON.stringify(m)).join('\n')}
 Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
@@ -163,7 +170,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
           return text.trim();
         } catch (error) {
           lastError = error;
-          if (error.status === 404) break; // model yo'q — keyingisi
+          if (error.status === 404 || error.status >= 500) break; // model yo'q yoki band (5xx) — keyingisi
           if (error.status === 400) continue; // sozlama qabul qilinmadi — soddarog'i
           throw error; // kalit, limit (429), tarmoq yoki timeout
         }

@@ -203,6 +203,36 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     drawByUser.set(userId, (drawByUser.get(userId) || 0) + 1);
   }
 
+  // Rasmni Telegram'ga yuklash. Telegraf keep-alive ulanishi Render'da ba'zan uziladi
+  // ("socket hang up") — shuning uchun Node'ning o'z fetch'i + tarmoq xatosida 2 marta qayta urinish.
+  async function uploadPhoto(ctx, image, extra = {}) {
+    const tg = ctx.telegram;
+    const root = String(tg.options?.apiRoot || 'https://api.telegram.org').replace(/\/+$/, '');
+    for (let attempt = 1; ; attempt++) {
+      const form = new FormData();
+      form.append('chat_id', String(ctx.chat.id));
+      for (const [key, value] of Object.entries(extra)) {
+        if (value !== undefined && value !== null) form.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
+      }
+      form.append('photo', new Blob([image], { type: 'image/jpeg' }), 'rasm.jpg');
+      try {
+        const res = await fetch(`${root}/bot${tg.token}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
+        const data = await res.json().catch(() => ({}));
+        if (data.ok) return data.result;
+        // Telegram javob berdi, lekin rad etdi (masalan 400) — qayta urinish foyda bermaydi
+        throw Object.assign(new Error(data.description || `Telegram HTTP ${res.status}`), { response: { error_code: data.error_code || res.status } });
+      } catch (error) {
+        const retry = !error.response || error.response.error_code >= 500 || error.response.error_code === 429;
+        if (!retry || attempt >= 3) {
+          // xato matnida token bo'lmasligi uchun (fetch xatolari URL'ni yozmaydi) — xabar qisqa
+          throw error.response ? error : new Error(`Telegram’ga rasm yuklanmadi: ${error.cause?.code || error.name || error.message}`);
+        }
+        console.warn(`Rasm yuklash ${attempt}-urinish xato (${error.cause?.code || error.message}) — qayta urinilyapti`);
+        await new Promise((r) => setTimeout(r, 700 * attempt));
+      }
+    }
+  }
+
   // AI so'ragan rasmni yasab, izoh (va kino tugmalari) bilan yuborish
   async function sendDrawing(ctx, prompt, text, markup, admin) {
     const quota = drawQuota(ctx.from.id, admin);
@@ -220,12 +250,12 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       const html = mdToHtml(text || '🎨');
       if (html.length <= CAPTION_LIMIT) {
         try {
-          return await ctx.replyWithPhoto({ source: image, filename: 'rasm.jpg' }, { caption: html, parse_mode: 'HTML', ...markup });
+          return await uploadPhoto(ctx, image, { caption: html, parse_mode: 'HTML', ...markup });
         } catch (error) {
           if (error?.response?.error_code !== 400) throw error;
         }
       }
-      await ctx.replyWithPhoto({ source: image, filename: 'rasm.jpg' });
+      await uploadPhoto(ctx, image);
       return sendAnswer(ctx, text || '🎨', markup);
     } catch (error) {
       console.warn('Rasm chizilmadi:', error.message);

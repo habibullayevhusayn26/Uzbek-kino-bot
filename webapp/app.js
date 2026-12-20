@@ -988,13 +988,37 @@
 
   const nativeHls = () => document.createElement('video').canPlayType('application/vnd.apple.mpegurl') !== '';
 
+  // ---------- video sifati ----------
+  // 1080p ~3.4 Mbit/s, 720p ~1.8, 480p ~0.8 talab qiladi. Avto: internetga qarab boshlaydi,
+  // qotsa — o'sha joyidan pastroq sifatga o'zi o'tadi. Tanlov eslab qolinadi.
+  const QUALITY_KEY = 'kino_quality';
+  const AUTO_CAP_KEY = 'kino_auto_cap';
+  const storeGet = (key) => { try { return localStorage.getItem(key) || ''; } catch { return ''; } };
+  const storeSet = (key, value) => { try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key); } catch {} };
+  function autoQuality() {
+    const c = navigator.connection || {};
+    let q = '720';
+    if (c.saveData || /2g|3g/.test(c.effectiveType || '') || (c.downlink && c.downlink < 2.5)) q = '480';
+    // oldingi safar avto rejim qotib pasaygan bo'lsa (6 soat ichida) — darhol o'shandan boshlaymiz
+    try {
+      const cap = JSON.parse(storeGet(AUTO_CAP_KEY) || 'null');
+      if (cap && Date.now() - cap.t < 6 * 3600 * 1000 && Number(cap.q) < Number(q)) q = cap.q;
+    } catch {}
+    return q;
+  }
+
   async function playIn(container, movie, playBtn) {
     playBtn.disabled = true;
     playBtn.textContent = '⏳ Yuklanmoqda...';
 
+    let mode = storeGet(QUALITY_KEY) || 'auto'; // 'auto' | '480' | '720' | '1080'
+    if (!/^(auto|480|720|1080)$/.test(mode)) mode = 'auto';
+    const wantedQuality = () => (mode === 'auto' ? autoQuality() : mode);
+    const loadSource = (q) => api(`/api/play/${encodeURIComponent(movie.code)}?q=${q}`);
+
     let source;
     try {
-      source = await api(`/api/play/${encodeURIComponent(movie.code)}`);
+      source = await loadSource(wantedQuality());
     } catch (error) {
       playBtn.disabled = false;
       playBtn.textContent = '▶️ Qayta urinish';
@@ -1013,6 +1037,7 @@
     });
     const info = el('div', { class: 'err' });
     const audioBox = el('div', { class: 'chips audio' });
+    const qualityBox = el('div', { class: 'chips quality' });
     const fsBtn = el('button', { type: 'button', class: 'fs-btn', text: '⛶', onclick: () => { haptic(); videoFs.toggle(); } });
 
     // ---------- 10 soniya orqaga / oldinga ----------
@@ -1057,7 +1082,7 @@
     };
 
     const wrap = el('div', { class: 'vwrap' }, [video, seekBtn(-10), seekBtn(10), hintLeft, hintRight, fsBtn]);
-    container.replaceChildren(wrap, audioBox, info);
+    container.replaceChildren(wrap, qualityBox, audioBox, info);
     videoFs.attach(wrap);
     activePlayer = { video, seek };
 
@@ -1115,15 +1140,110 @@
     if (isDesktop || !('ontouchstart' in window)) video.addEventListener('dblclick', (event) => { event.preventDefault(); videoFs.toggle(); });
 
     // manba havolasi brauzerga berilmaydi: video server orqali (shifrlangan, vaqtinchalik havola)
-    const attempts = [source.direct, source.src && location.origin + source.src].filter(Boolean);
+    const attemptsFor = (s) => [s.direct, s.src && location.origin + s.src].filter(Boolean);
+    let attempts = attemptsFor(source);
     let attempt = -1;
+
+    // ---------- sifat tugmalari va qotganda pasaytirish ----------
+    let pendingSeek = 0; // sifat almashganda shu joydan davom etadi
+    let switching = 0;
+    let started = false;
+    let stalls = [];
+    let stallTimer = null;
+    let lastSeek = 0;
+
+    function renderQualities() {
+      if (activeHls) return; // HLS — o'z sifatlari (renderHlsLevels)
+      const list = source.qualities || [];
+      if (list.length < 2) return qualityBox.replaceChildren();
+      const chip = (value, label) => el('button', {
+        type: 'button',
+        class: value === mode ? 'active' : '',
+        text: label,
+        onclick: () => {
+          if (value === mode) return;
+          haptic();
+          mode = value;
+          storeSet(QUALITY_KEY, value === 'auto' ? '' : value);
+          if (value !== 'auto') storeSet(AUTO_CAP_KEY, '');
+          const q = wantedQuality();
+          if (q === source.quality) return renderQualities();
+          switchQuality(q, '');
+        }
+      });
+      qualityBox.replaceChildren(
+        chip('auto', `⚡ Avto${mode === 'auto' && source.quality ? ` (${source.quality}p)` : ''}`),
+        ...list.map((q) => chip(q, `${q}p${q === '480' ? ' · tejamkor' : ''}`))
+      );
+    }
+
+    async function switchQuality(q, note) {
+      const token = ++switching;
+      const at = video.currentTime || pendingSeek || 0;
+      const wasPaused = video.paused && started;
+      info.textContent = note || `⏳ ${q}p ga o‘tilmoqda...`;
+      let next2;
+      try {
+        next2 = await loadSource(q);
+      } catch {
+        if (token === switching) info.textContent = 'Sifatni almashtirib bo‘lmadi — joriy sifatda davom etamiz.';
+        return;
+      }
+      if (token !== switching) return;
+      if (next2.kind !== 'file' || !next2.src) return;
+      source = next2;
+      attempts = attemptsFor(source);
+      attempt = -1;
+      pendingSeek = at;
+      started = false;
+      stalls = [];
+      clearTimeout(stallTimer);
+      renderQualities();
+      next();
+      if (wasPaused) video.addEventListener('loadedmetadata', () => video.pause(), { once: true });
+      if (note) setTimeout(() => { if (info.textContent === note) info.textContent = ''; }, 6000);
+    }
+
+    // Avto rejimda: qisqa vaqtda 3 marta qotsa yoki 5 soniyadan ko'p qotib tursa — pastroq sifat
+    function lowerQuality() {
+      const list = source.qualities || [];
+      const i = list.indexOf(source.quality);
+      return i > 0 ? list[i - 1] : '';
+    }
+    function onStall() {
+      if (!started || video.seeking || performance.now() - lastSeek < 3000 || activeHls) return;
+      const now = performance.now();
+      stalls = stalls.filter((t) => now - t < 90000);
+      stalls.push(now);
+      clearTimeout(stallTimer);
+      const act = () => {
+        const lower = lowerQuality();
+        if (!lower) return;
+        if (mode !== 'auto') {
+          const hint = `🐢 Internet sekin. Qotmasligi uchun ${lower}p ni tanlang.`;
+          info.textContent = hint;
+          setTimeout(() => { if (info.textContent === hint) info.textContent = ''; }, 8000);
+          return;
+        }
+        storeSet(AUTO_CAP_KEY, JSON.stringify({ q: lower, t: Date.now() }));
+        switchQuality(lower, `🐢 Internet sekin — ${lower}p ga o‘tildi`);
+      };
+      if (stalls.length >= 3) return act();
+      stallTimer = setTimeout(() => { if (video.readyState < 3 && !video.paused) act(); }, 5000);
+    }
+    video.addEventListener('seeking', () => { lastSeek = performance.now(); clearTimeout(stallTimer); });
+    video.addEventListener('loadedmetadata', () => {
+      if (pendingSeek > 1 && Number.isFinite(video.duration)) video.currentTime = Math.min(pendingSeek, video.duration - 1);
+      pendingSeek = 0;
+    });
+    renderQualities();
 
     function fail() {
       destroyPlayer();
       container.replaceChildren(
         el('div', { class: 'err', text: 'Video ochilmadi. Internetni tekshirib, qayta urinib ko‘ring.' }),
         el('div', { class: 'actions' }, [
-          el('button', { class: 'primary', text: '🔄 Qayta urinish', onclick: () => { attempt = -1; container.replaceChildren(wrap, audioBox, info); videoFs.attach(wrap); activePlayer = { video, seek }; next(); } })
+          el('button', { class: 'primary', text: '🔄 Qayta urinish', onclick: () => { attempt = -1; container.replaceChildren(wrap, qualityBox, audioBox, info); videoFs.attach(wrap); activePlayer = { video, seek }; next(); } })
         ])
       );
     }
@@ -1140,14 +1260,17 @@
       }
 
       if (source.kind === 'hls' && window.Hls && Hls.isSupported()) {
-        const hls = new Hls({ enableWorker: true, maxBufferLength: 60 });
+        // ABR: internet tezligiga qarab sifatni o'zi tanlaydi; ekrandan katta sifat yuklanmaydi
+        const hls = new Hls({ enableWorker: true, maxBufferLength: 60, capLevelToPlayerSize: true, startLevel: -1 });
         activeHls = hls;
         let recovered = false;
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           info.textContent = '';
+          renderHlsLevels(hls, qualityBox);
           video.play().catch(() => {});
         });
         hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => renderAudioTracks(hls, audioBox));
+        hls.on(Hls.Events.LEVEL_SWITCHED, () => renderHlsLevels(hls, qualityBox));
         hls.on(Hls.Events.ERROR, (_, data) => {
           if (!data.fatal) return;
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
@@ -1173,16 +1296,43 @@
       if (!activeHls) next();
     });
     video.addEventListener('playing', () => {
-      info.textContent = '';
+      if (!/^🐢/.test(info.textContent)) info.textContent = '';
+      started = true;
+      clearTimeout(stallTimer);
       keepAwake.on();
     });
     video.addEventListener('pause', () => keepAwake.off());
     video.addEventListener('ended', () => keepAwake.off());
     video.addEventListener('waiting', () => {
       if (!info.textContent) info.textContent = 'Yuklanmoqda...';
+      onStall();
     });
 
     next();
+  }
+
+  // HLS sifatlari: Avto (ABR) + mavjud darajalar
+  function renderHlsLevels(hls, box) {
+    const levels = hls.levels || [];
+    if (levels.length < 2) return box.replaceChildren();
+    const auto = hls.autoLevelEnabled;
+    const current = levels[hls.currentLevel] || levels[hls.loadLevel];
+    const label = (level) => (level && level.height ? `${level.height}p` : '');
+    const order = levels.map((level, index) => ({ level, index })).sort((a, b) => (a.level.height || 0) - (b.level.height || 0));
+    box.replaceChildren(
+      el('button', {
+        type: 'button',
+        class: auto ? 'active' : '',
+        text: `⚡ Avto${auto && label(current) ? ` (${label(current)})` : ''}`,
+        onclick: () => { hls.currentLevel = -1; renderHlsLevels(hls, box); }
+      }),
+      ...order.map(({ level, index }) => el('button', {
+        type: 'button',
+        class: !auto && index === hls.currentLevel ? 'active' : '',
+        text: label(level) || `#${index + 1}`,
+        onclick: () => { hls.currentLevel = index; renderHlsLevels(hls, box); }
+      }))
+    );
   }
 
   function renderAudioTracks(hls, box) {

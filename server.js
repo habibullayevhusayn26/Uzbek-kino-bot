@@ -38,6 +38,19 @@ function candidateUrls(movie) {
   });
 }
 
+// Sifat tanlash: asosiy manbada (…/player/dl/<id>/<sifat>/<hash>) 480/720/1080 versiyalari bor.
+// 1080p ~3 GB (~3.4 Mbit/s kerak), 480p ~0.7 GB (~0.8 Mbit/s) — sekin internetda qotmasligi uchun.
+const PLAY_QUALITIES = ['480', '720', '1080'];
+const QUALITY_RE = /(\/player\/dl\/\d+\/)(\d{3,4})(\/)/;
+const hasQualities = (url) => QUALITY_RE.test(url);
+const withQuality = (url, q) => url.replace(QUALITY_RE, `$1${q}$3`);
+// so'ralgan sifat ishlamasa: avval pastrog'i (sekin internetga mos), keyin yuqorirog'i
+function qualityOrder(q) {
+  const i = PLAY_QUALITIES.indexOf(q);
+  if (i < 0) return [...PLAY_QUALITIES].reverse();
+  return [q, ...PLAY_QUALITIES.slice(0, i).reverse(), ...PLAY_QUALITIES.slice(i + 1)];
+}
+
 function refererFor(movie) {
   if (!movie.needsReferer || !movie.sourceUrl) return '';
   try {
@@ -339,21 +352,27 @@ function startServer({
     }
   }
 
-  async function resolveMovie(movie) {
-    const cached = resolveCache.get(movie.code);
+  async function resolveMovie(movie, quality = '') {
+    const q = PLAY_QUALITIES.includes(quality) ? quality : '';
+    const cacheKey = `${movie.code}|${q}`;
+    const cached = resolveCache.get(cacheKey);
     if (cached && cached.expires > Date.now()) return cached.value;
 
     const referer = refererFor(movie);
     const value = (async () => {
       for (const url of candidateUrls(movie)) {
-        const found = await probe(url, referer);
-        if (found) return { ...found, referer };
+        // sifatli manba: so'ralgan sifat → pastrog'i → yuqorirog'i
+        const variants = hasQualities(url) ? qualityOrder(q || url.match(QUALITY_RE)[2]).map((v) => ({ url: withQuality(url, v), quality: v })) : [{ url, quality: '' }];
+        for (const variant of variants) {
+          const found = await probe(variant.url, referer);
+          if (found) return { ...found, referer, quality: variant.quality, qualities: hasQualities(url) ? PLAY_QUALITIES : [] };
+        }
       }
       return null;
     })();
-    resolveCache.set(movie.code, { expires: Date.now() + RESOLVE_TTL, value });
+    resolveCache.set(cacheKey, { expires: Date.now() + RESOLVE_TTL, value });
     const result = await value;
-    if (!result) resolveCache.set(movie.code, { expires: Date.now() + FAIL_TTL, value: Promise.resolve(null) });
+    if (!result) resolveCache.set(cacheKey, { expires: Date.now() + FAIL_TTL, value: Promise.resolve(null) });
     if (resolveCache.size > 3000) resolveCache.delete(resolveCache.keys().next().value);
     return result;
   }
@@ -518,10 +537,12 @@ function startServer({
     if (req.method === 'GET' && parts[1] === 'play' && parts[2]) {
       const movie = findByCode(decodeURIComponent(parts[2]));
       if (!movie) return sendJson(res, 404, { error: 'Kino topilmadi' });
-      const found = await resolveMovie(movie);
+      const found = await resolveMovie(movie, url.searchParams.get('q') || '');
       if (!found) return sendJson(res, 404, { error: 'Bu kinoning video manbasi hozir ishlamayapti' });
       return sendJson(res, 200, {
         kind: found.kind,
+        quality: found.quality || '', // haqiqatda berilgan sifat (so'ralgani ishlamasa — yaqini)
+        qualities: found.qualities || [], // tanlash mumkin bo'lganlar
         // manba havolasi berilmaydi — video faqat server orqali (shifrlangan, vaqtinchalik havola)
         src: proxyUrl(found.url, found.referer),
         // VIDEO_DIRECT=1: trafikni tejash uchun to'g'ridan-to'g'ri ham (bunda manba havolasi ko'rinadi)

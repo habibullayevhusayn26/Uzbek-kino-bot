@@ -497,6 +497,8 @@ body.video-fs .sheet-close, body.video-fs .tabs { display: none; }
 .player .err:empty { display: none; }
 .player .audio { margin-top: 8px; }
 .player .audio:empty { display: none; }
+.player .quality { margin-top: 8px; }
+.player .quality:empty { display: none; }
 
 /* ---------- tugmalar (kapsula) ---------- */
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }

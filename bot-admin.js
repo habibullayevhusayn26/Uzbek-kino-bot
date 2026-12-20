@@ -40,18 +40,31 @@ function registerAdminPanel(bot, deps) {
   }
 
   // ---------- Gemini API kalitlari (soni cheklanmagan; biri limitga yetsa — keyingisi) ----------
-  const KEY_STATE = { ok: '✅ ishlayapti', bad: '❌ ishlamayapti (yaroqsiz yoki bloklangan)' };
+  const bar = (pct) => '▓'.repeat(Math.round(pct / 10)) + '░'.repeat(10 - Math.round(pct / 10));
+  const shortModel = (m) => String(m).replace(/^gemini-/, '');
   async function showKeys(ctx, note = '') {
     const list = aiKeys.list();
     const lines = list.map((k, i) => {
-      const state = k.state === 'limited'
-        ? `⏳ limitda: ${k.busy.map((b) => `${esc(b.model)} (${b.hours} soatda tiklanadi)`).join(', ')}`
-        : KEY_STATE[k.state];
-      return `${i + 1}. <code>${esc(k.label)}</code> — ${state}${k.source === 'env' ? ' <i>(.env)</i>' : ''}`;
+      const state = k.state === 'bad' ? '❌ ishlamayapti (yaroqsiz yoki bloklangan)'
+        : k.state === 'limited' ? '⏳ limitda'
+          : k.active ? '🟢 hozir ishlatilmoqda' : '✅ ishlayapti (zaxirada)';
+      const rows = [`${i + 1}. <code>${esc(k.label)}</code> — ${state}${k.source === 'env' ? ' <i>(.env)</i>' : ''}`];
+      // bugungi sarf: model bo'yicha, limit ma'lum bo'lsa — foiz va chiziq
+      for (const u of k.used) {
+        rows.push(u.limit
+          ? `   • ${esc(shortModel(u.model))}: ${u.count}/${u.limit} — <b>${u.pct === 0 && u.count ? '&lt;1' : u.pct}%</b> ${bar(u.pct)}`
+          : `   • ${esc(shortModel(u.model))}: ${u.count} ta so‘rov`);
+      }
+      if (!k.used.length && k.state !== 'bad') rows.push('   • bugun ishlatilmagan — 0%');
+      for (const b of k.busy || []) rows.push(`   ⏳ ${esc(shortModel(b.model))}: limit tugagan, ~${b.hours} soatda tiklanadi`);
+      return rows.join('\n');
     });
-    const text = `${note ? `${note}\n\n` : ''}🔑 <b>Gemini API kalitlari</b>: ${list.length} ta\n\n` +
-      (lines.length ? lines.join('\n') : 'Hali kalit yo‘q — AI o‘chiq.') +
-      '\n\nBitta kalitning kunlik limiti tugasa, bot avtomatik keyingisiga o‘tadi.\n' +
+    const counts = { ok: list.filter((k) => k.state === 'ok').length, limited: list.filter((k) => k.state === 'limited').length, bad: list.filter((k) => k.state === 'bad').length };
+    const text = `${note ? `${note}\n\n` : ''}🔑 <b>Gemini API kalitlari</b>: ${list.length} ta` +
+      (list.length ? ` (✅ ${counts.ok} ishlayapti, ⏳ ${counts.limited} limitda, ❌ ${counts.bad} ishlamayapti)` : '') + '\n\n' +
+      (lines.length ? lines.join('\n\n') : 'Hali kalit yo‘q — AI o‘chiq.') +
+      '\n\nBitta kalitning kunlik limiti tugasa, bot avtomatik keyingisiga o‘tadi. Limitlar har kuni ~12:00–13:00 (Toshkent vaqti) yangilanadi.\n' +
+      '📊 Foizlarni bot o‘zi sanaydi: kalit boshqa joyda ham ishlatilsa, haqiqiy sarf ko‘proq bo‘ladi.\n' +
       '💡 Har bir kalitni <b>alohida Google Cloud loyihasidan</b> oling: bitta loyihadagi kalitlar limitni bo‘lishadi.';
     const panel = list.filter((k) => k.source === 'panel');
     const rows = [];

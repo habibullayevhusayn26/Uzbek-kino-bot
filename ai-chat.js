@@ -32,6 +32,7 @@ const IMAGE_TAG_RE = /\[\[\s*RASM\s*\|([^\]]*)\]\]/gi;
 const IMAGES_PER_USER_DAY = Number(process.env.IMAGES_PER_USER_DAY) || 5; // adminlarga cheklov yo'q
 const IMAGES_PER_DAY = Number(process.env.IMAGES_PER_DAY) || 150; // bepul limit (~10 000 neuron) ichida qolish uchun
 const CAPTION_LIMIT = 1000; // Telegram rasm izohi ≤ 1024
+const { parseSize, costUnits } = require('./image-gen');
 const TRANSCRIPT_RE = /\[\[\s*MATN\s*\|([\s\S]*?)\]\]\s*/i;
 // Gemini qabul qiladigan video turlari (Telegram'dagi nomi → Gemini nomi)
 const VIDEO_MIME = { 'video/mp4': 'video/mp4', 'video/quicktime': 'video/mov', 'video/mov': 'video/mov', 'video/mpeg': 'video/mpeg', 'video/webm': 'video/webm', 'video/x-msvideo': 'video/avi', 'video/avi': 'video/avi', 'video/3gpp': 'video/3gpp', 'video/x-flv': 'video/x-flv', 'video/x-ms-wmv': 'video/wmv' };
@@ -125,6 +126,7 @@ Images:
 ${canDraw ? `Drawing pictures:
 - You CAN create pictures. When the user asks you to draw / create / generate a picture, poster, logo, wallpaper, avatar, illustration etc., add at the VERY END of your reply one line:
 [[RASM|detailed English prompt for an image model: subject, style, colors, lighting, composition]]
+- SIZE: if the user asks for a specific size or shape, add it as a third part: [[RASM|prompt|WIDTHxHEIGHT]] in pixels (e.g. 1090x100, 1920x1080) or [[RASM|prompt|W:H]] for a ratio (e.g. 3:5, 16:9). Copy the user's numbers exactly; for named formats use: phone wallpaper / story / reels 9:16, YouTube thumbnail 1280x720, YouTube banner 2048x1152, Instagram post 1:1, Instagram portrait 4:5, desktop wallpaper 1920x1080, A4 / poster 1:1.414, avatar 1:1. No size requested → no third part (square 1024x1024). Fit the composition to the shape (e.g. "wide panoramic", "tall vertical"). Max side is 2048 px; bigger sizes are scaled down automatically.
 - Your visible text becomes the picture caption: one short sentence in the user's language. One picture per reply.
 - You can't edit or change the user's existing photos — only draw a new picture from a description; say so if asked to edit, and offer to draw a new one.
 ${admin ? `- This user is the bot ADMIN: no daily limits, and mature themes are allowed — horror, blood and gore, violence, weapons, war, dark or edgy humor, scary monsters, swimwear or revealing outfits, romantic (non-explicit) scenes. Write vivid prompts for these instead of refusing.
@@ -195,18 +197,20 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
   let drawDay = '';
   let drawTotal = 0;
   const drawByUser = new Map();
-  function drawQuota(userId, admin) {
+  // Hisob "ulush"larda: oddiy 1024×1024 = 1, katta/keng o'lchamli rasm (qimmatroq) = 2-8
+  function drawQuota(userId, admin, units = 1) {
     const day = new Date().toISOString().slice(0, 10);
     if (day !== drawDay) { drawDay = day; drawTotal = 0; drawByUser.clear(); }
     if (admin) return null; // adminga cheklov yo'q (faqat Cloudflare'ning o'z kunlik limiti)
-    if (drawTotal >= IMAGES_PER_DAY) return 'total';
-    if ((drawByUser.get(userId) || 0) >= IMAGES_PER_USER_DAY) return 'user';
+    if (drawTotal + units > IMAGES_PER_DAY) return 'total';
+    const used = drawByUser.get(userId) || 0;
+    if (used + units > IMAGES_PER_USER_DAY) return used >= IMAGES_PER_USER_DAY ? 'user' : 'big';
     return null;
   }
-  function countDraw(userId, admin) {
+  function countDraw(userId, admin, units = 1) {
     if (admin) return; // admin rasmlari foydalanuvchilarning 150 talik hisobini kamaytirmaydi
-    drawTotal++;
-    drawByUser.set(userId, (drawByUser.get(userId) || 0) + 1);
+    drawTotal += units;
+    drawByUser.set(userId, (drawByUser.get(userId) || 0) + units);
   }
 
   // Rasmni Telegram'ga yuklash. Telegraf keep-alive ulanishi Render'da ba'zan uziladi
@@ -250,19 +254,28 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
   }
 
   // AI so'ragan rasmni yasab, izoh (va kino tugmalari) bilan yuborish
-  async function sendDrawing(ctx, prompt, text, markup, admin) {
-    const quota = drawQuota(ctx.from.id, admin);
+  async function sendDrawing(ctx, prompt, text, markup, admin, size = null) {
+    const units = costUnits(size);
+    const quota = drawQuota(ctx.from.id, admin, units);
     if (quota) {
+      const left = IMAGES_PER_USER_DAY - (drawByUser.get(ctx.from.id) || 0);
       const note = quota === 'user'
         ? `😅 Bugun sizga ${IMAGES_PER_USER_DAY} ta rasm chizdim — ertaga yana chizaman! 🎨`
-        : '😅 Bugungi rasm chizish limiti tugadi. Ertaga yana chizaman! 🎨';
+        : quota === 'big'
+          ? `😅 Bu o‘lchamdagi rasm ${units} ta rasm o‘rniga sanaladi, bugun sizda ${left} ta qoldi. Kichikroq o‘lcham so‘rang yoki ertaga yozing 🎨`
+          : '😅 Bugungi rasm chizish limiti tugadi. Ertaga yana chizaman! 🎨';
       return sendAnswer(ctx, [text, note].filter(Boolean).join('\n\n'), markup);
     }
     ctx.sendChatAction('upload_photo').catch(() => {});
     const uploading = setInterval(() => ctx.sendChatAction('upload_photo').catch(() => {}), 4500);
     try {
-      const image = await imageGen.generate(prompt);
-      countDraw(ctx.from.id, admin);
+      const image = await imageGen.generate(prompt, size);
+      countDraw(ctx.from.id, admin, units);
+      // o'lcham so'ralgan bo'lsa — haqiqiy o'lchamni izohda ko'rsatamiz
+      const sizeNote = size
+        ? `📐 ${size.width}×${size.height}${size.scaled ? ` (so‘ralgan ${size.requested}: eng kattasi 2048 px, nisbat ≤ 20:1)` : ''}`
+        : '';
+      text = [text, sizeNote].filter(Boolean).join('\n');
       const html = mdToHtml(text || '🎨');
       if (html.length <= CAPTION_LIMIT) {
         try {
@@ -427,21 +440,25 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       // ovozli xabar matni: [[MATN|...]] — javobdan olib tashlanadi, xotiraga yoziladi
       const transcript = (reply.match(TRANSCRIPT_RE)?.[1] || '').trim().slice(0, MAX_INPUT);
       // rasm so'rovi: [[RASM|prompt]] — birinchisi olinadi, hammasi matndan olib tashlanadi
-      const drawPrompt = [...reply.matchAll(IMAGE_TAG_RE)].map((m) => m[1].trim()).find(Boolean) || '';
+      const drawTag = [...reply.matchAll(IMAGE_TAG_RE)].map((m) => m[1].trim()).find(Boolean) || '';
+      // [[RASM|prompt|1090x100]] — uchinchi qism (ixtiyoriy) o'lcham
+      const drawParts = drawTag.split('|');
+      const drawSize = drawParts.length > 1 ? parseSize(drawParts.at(-1)) : null;
+      const drawPrompt = (drawSize ? drawParts.slice(0, -1) : drawParts).join(' ').trim();
       const cleanReply = reply.replace(TRANSCRIPT_RE, '').replace(IMAGE_TAG_RE, '').trim() || (drawPrompt ? '🎨' : '🙂');
       if (s) {
         // xotirada rasm/video/ovozning o'zi saqlanmaydi (xotira tejaladi) — faqat belgi (ovozda — aytilgan matn)
         const saved = !image ? history.at(-1)
           : kind === 'audio' ? { role: 'user', text: `${MEDIA_TEXT.audio.saved} ${transcript || question}` }
           : { role: 'user', text: `${MEDIA_TEXT[kind].saved} ${question}` };
-        const modelText = drawPrompt && canDraw ? `${cleanReply}\n[🎨 rasm chizildi: ${drawPrompt.slice(0, 300)}]` : cleanReply;
+        const modelText = drawPrompt && canDraw ? `${cleanReply}\n[🎨 rasm chizildi${drawSize ? ` ${drawSize.width}×${drawSize.height}` : ''}: ${drawPrompt.slice(0, 300)}]` : cleanReply;
         s.history = [...history.slice(0, -1), saved, { role: 'model', text: modelText }].slice(-MAX_TURNS);
         s.at = Date.now();
       }
       const { text, markup } = attachMovies(ctx, cleanReply);
       // inline tugmalar bo'lsa — ular; aks holda suhbat klaviaturasi (u baribir ochiq qoladi)
       const extra = markup || (s ? chatKeyboard() : undefined);
-      if (drawPrompt && canDraw) await sendDrawing(ctx, drawPrompt, text, extra, admin);
+      if (drawPrompt && canDraw) await sendDrawing(ctx, drawPrompt, text, extra, admin, drawSize);
       else await sendAnswer(ctx, text, extra);
     } catch (error) {
       console.warn('AI yordamchi xatosi:', error.message);

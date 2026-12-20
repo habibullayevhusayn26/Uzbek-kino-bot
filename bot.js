@@ -99,7 +99,18 @@ const GEMINI_KEYS = [...new Set([
   ...Array.from({ length: 10 }, (_, i) => process.env[`GEMINI_API_KEY_${i + 1}`] || '')
 ].map((k) => k.trim()).filter(Boolean))].slice(0, 10);
 // Kalit bo'lmasa ham yaratiladi: admin paneldan («🔑 Gemini kalitlari») qo'shilgan zahoti AI yonadi
-const gemini = createGemini({ apiKeys: GEMINI_KEYS, model: String(process.env.GEMINI_MODEL || '').trim() || undefined });
+const gemini = createGemini({ apiKeys: GEMINI_KEYS, model: String(process.env.GEMINI_MODEL || '').trim() || undefined, onUsageChange: () => saveUsageSoon() });
+
+// Kalitlarning kunlik hisobi bazaga saqlanadi (30 soniyada ko'pi bilan bir marta) — qayta ishga tushsa yo'qolmasin
+let usageTimer = null;
+function saveUsageSoon() {
+  if (usageTimer) return;
+  usageTimer = setTimeout(() => {
+    usageTimer = null;
+    storage.setSetting('geminiUsage', gemini.exportUsage()).catch((e) => console.warn('Gemini hisobi saqlanmadi:', e.message));
+  }, Number(process.env.GEMINI_USAGE_SAVE_MS) || 30000);
+  usageTimer.unref?.();
+}
 
 // Admin panelda qo'shilgan kalitlar bazada (settings.geminiKeys) saqlanadi — soni cheklanmagan
 const KEYS_SETTING = 'geminiKeys';
@@ -112,6 +123,7 @@ function applyKeys() {
 async function loadPanelKeys() {
   const stored = await storage.getSetting(KEYS_SETTING).catch((e) => { console.warn('Gemini kalitlari o‘qilmadi:', e.message); return []; });
   panelKeys = Array.isArray(stored) ? stored.filter((k) => typeof k === 'string' && k.trim()) : [];
+  gemini.importUsage(await storage.getSetting('geminiUsage').catch(() => null));
   applyKeys();
   if (gemini.keyCount > 1) console.log(`Gemini: ${gemini.keyCount} ta API kalit ulandi.`);
   if (!gemini.enabled) console.warn('Gemini kaliti yo‘q — qidiruv AI’siz ishlaydi. Admin panel → «🔑 Gemini kalitlari» orqali qo‘shing.');
@@ -119,7 +131,7 @@ async function loadPanelKeys() {
 const aiKeys = {
   list() {
     const fromEnv = new Set(GEMINI_KEYS);
-    return gemini.keyStatus().map((k) => ({ id: keyId(k.key), label: k.label, state: k.state, busy: k.busy || [], source: fromEnv.has(k.key) ? 'env' : 'panel' }));
+    return gemini.keyStatus().map((k) => ({ id: keyId(k.key), label: k.label, state: k.state, busy: k.busy || [], used: k.used || [], total: k.total || 0, active: k.active, source: fromEnv.has(k.key) ? 'env' : 'panel' }));
   },
   async add(raw) {
     const found = [...new Set(String(raw || '').split(/[\s,;]+/).map((k) => k.trim()).filter((k) => k.length >= 20 && k.length <= 200))];
@@ -654,6 +666,8 @@ main().catch((error) => {
 
 async function shutdown(signal) {
   if (server) server.close();
+  // kalitlar hisobi saqlanib qolsin (Render deploy paytida SIGTERM yuboradi)
+  await storage.setSetting('geminiUsage', gemini.exportUsage()).catch(() => {});
   try { bot.stop(signal); } catch {}
   await storage.close().catch(() => {});
   process.exit(0);

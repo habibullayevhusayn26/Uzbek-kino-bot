@@ -35,7 +35,12 @@ function retryAfterMs(error) {
   return Math.min(ms + 1000, 24 * 3600000);
 }
 
-function createGemini({ apiKey, apiKeys = [], model }) {
+// Gemini kunlik limitlari Tinch okeani vaqti bo'yicha yarim tunda yangilanadi
+const quotaDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
+// Ma'lum kunlik limitlar (so'rov/kun, bepul tarif). Noma'lumlari 429 xabaridan o'rganiladi ("limit: 500, model: ...")
+const KNOWN_DAILY_LIMITS = { 'gemini-3.5-flash-lite': 500 };
+
+function createGemini({ apiKey, apiKeys = [], model, onUsageChange = null }) {
   // Kalitlar soni cheklanmagan; admin paneldan ish vaqtida qo'shiladi/o'chiriladi (setKeys).
   // Kalitlar har xil Google Cloud loyihalaridan bo'lishi kerak (limit loyihaga beriladi).
   // Biri limitga yetsa — keyingisi; hammasida tugasa — keyingi (zaxira) model.
@@ -44,6 +49,22 @@ function createGemini({ apiKey, apiKeys = [], model }) {
   const label = (key) => `…${key.slice(-4)}`; // logda/adminga kalitning faqat oxirgi 4 belgisi
   const models = [...new Set([model, ...FALLBACK_MODELS].filter(Boolean))];
   let lastModel = null; // oxirgi ishlagan model (admin ma'lumoti uchun)
+  let lastKey = null; // hozir ishlatilayotgan kalit
+  // Kunlik hisob: bot o'zi sanaydi (Google qolgan limitni ko'rsatmaydi). Kalit o'rniga uning xeshi saqlanadi.
+  const keyHash = (key) => require('crypto').createHash('sha256').update(key).digest('hex').slice(0, 12);
+  let usage = { day: quotaDay(), counts: {} }; // counts["xesh|model"] = so'rovlar soni
+  const dailyLimits = { ...KNOWN_DAILY_LIMITS };
+  function usageNow() {
+    const day = quotaDay();
+    if (usage.day !== day) usage = { day, counts: {} };
+    return usage;
+  }
+  function countUse(key, m, value = null) {
+    const u = usageNow();
+    const id = `${keyHash(key)}|${m}`;
+    u.counts[id] = value ?? (u.counts[id] || 0) + 1;
+    if (onUsageChange) onUsageChange();
+  }
   // Chetga qo'yilganlar: "kalit|model" (limit), "kalit|*" (kalit yaroqsiz), "*|model" (model yo'q / band)
   const cooldown = new Map();
   const cooled = (id) => cooldown.get(id) > Date.now();
@@ -52,6 +73,12 @@ function createGemini({ apiKey, apiKeys = [], model }) {
   function markLimited(key, modelName, error) {
     const ms = retryAfterMs(error);
     cool(`${key}|${modelName}`, ms);
+    // kunlik limit bo'lsa: limit qiymatini o'rganamiz va hisobni 100% qilamiz
+    if (/per day|PerDay/i.test(String(error.message))) {
+      const lim = Number(String(error.message).match(/limit:\s*(\d+)/i)?.[1]);
+      if (lim > 0) dailyLimits[modelName] = lim;
+      if (dailyLimits[modelName]) countUse(key, modelName, Math.max(dailyLimits[modelName], usageNow().counts[`${keyHash(key)}|${modelName}`] || 0));
+    }
     const next = keys.length > 1 ? 'keyingi kalit/model' : 'boshqa model';
     console.warn(`Gemini kalit ${label(key)}: ${modelName} limiti tugadi — ${Math.round(ms / 60000)} daqiqa ${next} ishlatiladi.`);
   }
@@ -83,6 +110,8 @@ function createGemini({ apiKey, apiKeys = [], model }) {
           const result = await exec(m, key, config);
           modelConfig.set(`${kind}:${m}`, config);
           lastModel = m;
+          lastKey = key;
+          countUse(key, m);
           return result;
         } catch (error) {
           lastError = error;
@@ -104,19 +133,39 @@ function createGemini({ apiKey, apiKeys = [], model }) {
   // Har bir kalit holati: admin panel va AI uchun (kalitning o'zi emas — faqat oxirgi 4 belgisi)
   function keyStatus() {
     const now = Date.now();
+    const u = usageNow();
     return keys.map((key) => {
-      if (cooled(`${key}|*`)) return { key, label: label(key), state: 'bad' };
+      const h = keyHash(key);
+      // shu kalitda ishlatilgan modellar: so'rovlar soni, ma'lum bo'lsa — limit va foiz
+      const used = models.map((m) => {
+        const count = u.counts[`${h}|${m}`] || 0;
+        const limit = dailyLimits[m] || null;
+        return { model: m, count, limit, pct: limit ? Math.min(100, Math.round((count / limit) * 100)) : null };
+      }).filter((x) => x.count > 0);
+      const total = used.reduce((n, x) => n + x.count, 0);
+      if (cooled(`${key}|*`)) return { key, label: label(key), state: 'bad', used, total, active: false };
       const busy = models.filter((m) => cooled(`${key}|${m}`)).map((m) => ({ model: m, hours: Math.max(1, Math.round((cooldown.get(`${key}|${m}`) - now) / 3600000)) }));
-      return { key, label: label(key), state: busy.length ? 'limited' : 'ok', busy };
+      // asosiy model limitda bo'lsa "limitda" (zaxira modellar ishlayotgan bo'lsa ham)
+      const state = busy.some((b) => b.model === models[0]) || busy.length === models.length ? 'limited' : 'ok';
+      return { key, label: label(key), state, busy, used, total, active: key === lastKey && state !== 'bad' };
     });
   }
   function status() {
     if (!keys.length) return '0 ta kalit (AI o‘chiq)';
-    const parts = keyStatus().map((k, i) => `#${i + 1} ${k.label}: ${k.state === 'bad' ? 'ishlamayapti' : k.state === 'limited' ? 'limitda — ' + k.busy.map((b) => `${b.model} (${b.hours} soatda tiklanadi)`).join(', ') : 'ishlayapti'}`);
+    const parts = keyStatus().map((k, i) => `#${i + 1} ${k.label}${k.active ? ' (hozir ishlatilmoqda)' : ''}: ${k.state === 'bad' ? 'ishlamayapti' : k.state === 'limited' ? 'limitda — ' + k.busy.map((b) => `${b.model} (${b.hours} soatda tiklanadi)`).join(', ') : 'ishlayapti'}; bugun ${k.used.map((x) => `${x.model} ${x.count}${x.limit ? `/${x.limit} (${x.pct}%)` : ''}`).join(', ') || '0 so‘rov'}`);
     return `${keys.length} ta kalit. ${parts.join('; ')}`;
   }
   function setKeys(list) {
     keys = clean(list);
+  }
+  // Hisobni bazaga saqlash/yuklash (server qayta ishga tushsa yo'qolmasin)
+  function exportUsage() {
+    return { ...usageNow(), limits: dailyLimits };
+  }
+  function importUsage(saved) {
+    if (!saved || typeof saved !== 'object') return;
+    if (saved.limits) for (const [m, v] of Object.entries(saved.limits)) if (Number(v) > 0) dailyLimits[m] = Number(v);
+    if (saved.day === quotaDay() && saved.counts) usage = { day: saved.day, counts: { ...saved.counts } };
   }
   // Kalitni tekshirish: modellar ro'yxatini so'raydi — kunlik generatsiya limitini sarflamaydi
   async function checkKey(key) {
@@ -271,7 +320,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
   const askJson = (prompt, options) => ask(prompt, options);
 
   return {
-    analyze, generateAliases, chat, askJson, status, keyStatus, setKeys, checkKey,
+    analyze, generateAliases, chat, askJson, status, keyStatus, setKeys, checkKey, exportUsage, importUsage,
     get keyCount() { return keys.length; },
     get enabled() { return keys.length > 0; },
     get model() { return lastModel || models[0]; }

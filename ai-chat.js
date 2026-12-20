@@ -251,7 +251,7 @@ function splitText(text, limit = TG_LIMIT) {
   return chunks;
 }
 
-function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, search, webApp = {}, isAdmin = () => false, adminInfo = null, imageGen = null, publicUrl = '', storage = null, getUserMovies = null, getCustomPrompt = null }) {
+function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, search, webApp = {}, isAdmin = () => false, adminInfo = null, imageGen = null, publicUrl = '', storage = null, getUserMovies = null, getCustomPrompt = null, getVoice = null }) {
   // har bir so'rovda admin ko'rsatmasining eng yangi holati qo'shiladi
   const sp = (o, options) => systemPrompt(o, { ...options, custom: String(getCustomPrompt?.() || '').trim() });
   const canDraw = Boolean(imageGen?.enabled);
@@ -597,14 +597,16 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     .slice(0, 1500);
 
   // Faqat ovozli xabar (matnsiz); kino tugmalari bo'lsa — ovoz ostida. Ovoz chiqmasa — false (matn yuboriladi)
-  async function sendVoiceReply(ctx, text, extra) {
+  // role: admin sevgilim/rol rejimida — admin panelda tanlangan alohida ovoz
+  async function sendVoiceReply(ctx, text, extra, role = false) {
     if (!canSpeak) return false;
     const say = speechText(text);
     if (!say) return false;
     ctx.sendChatAction('record_voice').catch(() => {});
     const recording = setInterval(() => ctx.sendChatAction('record_voice').catch(() => {}), 4500);
     try {
-      const mp3 = await toMp3(await gemini.speak(say));
+      const voice = getVoice?.(role ? 'role' : 'normal');
+      const mp3 = await toMp3(await gemini.speak(say, voice ? { voice } : {}));
       await uploadPhoto(ctx, mp3, { ...extra }, VOICE_FILE);
       return true;
     } catch (error) {
@@ -763,11 +765,11 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
         await dropDraft(ctx, draft);
         await sendDrawing(ctx, drawPrompt, text, extra, admin, drawSize);
       } else if (voiceIn) {
-        if (!(await sendVoiceReply(ctx, text, extra))) await sendAnswer(ctx, text, extra);
+        if (!(await sendVoiceReply(ctx, text, extra, admin && Boolean(s?.role)))) await sendAnswer(ctx, text, extra);
       } else if (wantsVoice && canSpeak) {
         // ovoz so'raldi — yozilayotgan matn olib tashlanadi, faqat ovoz ketadi
         await dropDraft(ctx, draft);
-        if (!(await sendVoiceReply(ctx, text, extra))) await sendAnswer(ctx, text, extra);
+        if (!(await sendVoiceReply(ctx, text, extra, admin && Boolean(s?.role)))) await sendAnswer(ctx, text, extra);
       } else {
         await finishAnswer(ctx, draft, text, extra);
       }
@@ -1127,6 +1129,20 @@ Return JSON: {"find_movie": true|false}`, { timeoutMs: 6000, maxOutputTokens: 30
     isActive: (chatId) => Boolean(session(chatId)),
     stop: (chatId) => { if (sessions.delete(chatId)) persist(chatId); },
     noteWatched: (userId, movie) => noteWatched(userId, movie).catch(() => {}),
+    // admin panel: tanlangan ovozdan namuna
+    async voiceSample(ctx, kind) {
+      if (!canSpeak) return false;
+      const voice = getVoice?.(kind);
+      const text = kind === 'role' ? 'Salom, jonim… Seni juda sog‘indim. Bugun kechqurun birga kino ko‘ramizmi?' : 'Assalomu alaykum! Men sizning kino yordamchingizman. Qanday kino ko‘rishni xohlaysiz?';
+      try {
+        const mp3 = await toMp3(await gemini.speak(text, voice ? { voice } : {}));
+        await uploadPhoto(ctx, mp3, { caption: `🎧 Namuna: ${voice || 'standart'}` }, VOICE_FILE);
+        return true;
+      } catch (error) {
+        console.warn('Ovoz namunasi xatosi:', error.status || '', error.message);
+        return false;
+      }
+    },
     handleGuest,
     serveGuestImage
   };

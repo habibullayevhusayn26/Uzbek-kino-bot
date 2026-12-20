@@ -10,7 +10,12 @@ const FIELD_KEY = { title: 'title', video: 'videoUrl', poster: 'poster', year: '
 const OPTIONAL = new Set(['poster', 'year', 'rating', 'genres', 'quality', 'description']);
 
 function registerAdminPanel(bot, deps) {
-  const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities, aiKeys, aiPrompt } = deps;
+  const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities, aiKeys, aiPrompt, aiVoice } = deps;
+  const VOICE_INFO = {
+    Zephyr: 'yorqin', Kore: 'qat’iy', Leda: 'yosh', Aoede: 'yengil', Callirrhoe: 'bosiq', Autonoe: 'yorqin', Despina: 'nozik',
+    Erinome: 'tiniq', Laomedeia: 'quvnoq', Achernar: 'mayin', Gacrux: 'yetuk', Pulcherrima: 'dadil', Vindemiatrix: 'muloyim', Sulafat: 'iliq'
+  };
+  const VOICE_KIND = { normal: '🎙 Oddiy rejim', role: '💋 Sevgilim rejimi' };
   // userId -> { mode: 'add'|'edit'|'delete'|'editpick', step, data, code }
   const sessions = new Map();
 
@@ -26,7 +31,12 @@ function registerAdminPanel(bot, deps) {
       [Markup.button.callback('🔄 Qayta yuklash', 'adm:reload')]
     ];
     if (aiKeys) rows[2].push(Markup.button.callback('🔑 Gemini kalitlari', 'adm:keys'));
-    if (aiPrompt) rows.push([Markup.button.callback('🧠 AI ko‘rsatmasi', 'adm:aiprompt')]);
+    if (aiPrompt || aiVoice) {
+      rows.push([
+        ...(aiPrompt ? [Markup.button.callback('🧠 AI ko‘rsatmasi', 'adm:aiprompt')] : []),
+        ...(aiVoice ? [Markup.button.callback('🔊 AI ovozi', 'adm:voice')] : [])
+      ]);
+    }
     if (webApp.enabled) rows.push([Markup.button.webApp('🖥 Mini App admin panel', `${webApp.url}/?admin=1`)]);
     return Markup.inlineKeyboard(rows);
   }
@@ -93,6 +103,31 @@ function registerAdminPanel(bot, deps) {
       `${note ? `${note}\n\n` : ''}🧠 <b>AI ko‘rsatmasi</b>\nBu yerda yozganingiz bo‘yicha AI <b>barcha foydalanuvchilarga</b> javob beradi: xarakteri, uslubi, nimani gapirishi, nimani qilmasligi.\n\n${body}`,
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
     );
+  }
+
+  // ---------- AI ovozi ----------
+  function showVoices(ctx, note = '') {
+    const line = (kind) => `${VOICE_KIND[kind]}: <b>${esc(aiVoice.get(kind))}</b>${VOICE_INFO[aiVoice.get(kind)] ? ` (${VOICE_INFO[aiVoice.get(kind)]})` : ''}`;
+    return ctx.reply(
+      `${note ? `${note}\n\n` : ''}🔊 <b>AI ovozi</b>\nAI ovozli javob berganda shu ovozlar ishlatiladi.\n\n${line('normal')}\n${line('role')}`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('🎙 Oddiy rejim ovozi', 'adm:vpick:normal')],
+          [Markup.button.callback('💋 Sevgilim ovozi', 'adm:vpick:role')],
+          [Markup.button.callback('⬅️ Admin panel', 'adm:menu')]
+        ])
+      }
+    );
+  }
+  function pickVoice(ctx, kind) {
+    const list = aiVoice.lists[kind] || [];
+    const current = aiVoice.get(kind);
+    const buttons = list.map((v) => Markup.button.callback(`${v === current ? '✅ ' : ''}${v} — ${VOICE_INFO[v] || ''}`, `adm:vset:${kind}:${v}`));
+    const rows = [];
+    for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+    rows.push([Markup.button.callback('⬅️ Orqaga', 'adm:voice')]);
+    return ctx.reply(`${VOICE_KIND[kind]} uchun ovozni tanlang — tanlaganingizdan keyin namuna yuboraman 🎧`, Markup.inlineKeyboard(rows));
   }
 
   async function handleAiPromptInput(ctx, session) {
@@ -426,6 +461,23 @@ function registerAdminPanel(bot, deps) {
       case 'keys':
         sessions.delete(userId);
         return aiKeys ? showKeys(ctx) : null;
+      case 'voice':
+        return aiVoice ? showVoices(ctx) : null;
+      case 'vpick':
+        return aiVoice && VOICE_KIND[arg] ? pickVoice(ctx, arg) : null;
+      case 'vset': {
+        if (!aiVoice) return null;
+        const [kind, voice] = arg.split(':');
+        try {
+          await aiVoice.set(kind, voice);
+        } catch (error) {
+          return ctx.reply(`❗ ${esc(error.message)}`, { parse_mode: 'HTML' });
+        }
+        await ctx.reply(`✅ ${VOICE_KIND[kind]} ovozi: <b>${esc(voice)}</b>. Namuna tayyorlanmoqda...`, { parse_mode: 'HTML' });
+        ctx.sendChatAction('record_voice').catch(() => {});
+        const sent = await aiVoice.sample(ctx, kind).catch(() => false);
+        return showVoices(ctx, sent ? '' : '⚠️ Namuna yuborilmadi (ovoz limiti tugagan bo‘lishi mumkin) — ovoz baribir saqlandi.');
+      }
       case 'aiprompt':
         sessions.delete(userId);
         return aiPrompt ? showAiPrompt(ctx) : null;

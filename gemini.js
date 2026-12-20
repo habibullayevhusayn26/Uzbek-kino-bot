@@ -399,14 +399,15 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
   // Matnni ovozga aylantirish: { mimeType, data: Buffer } (WAV yoki PCM)
   async function speak(text, { voice = TTS_VOICE } = {}) {
     const ttsConfig = { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } };
-    return run('tts', [ttsConfig], async (m, key, config) => {
+    // ovoz har so'rovda o'zi (run() modelning 'ishlagan sozlamasini' eslab qoladi — ovoz unga kirmasin)
+    return run('tts', [{}], async (m, key) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), TTS_TIMEOUT_MS);
       try {
         const res = await fetch(`${API_BASE}/models/${encodeURIComponent(m)}:generateContent`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: config }),
+          body: JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: ttsConfig }),
           signal: controller.signal
         });
         const data = await res.json().catch(() => ({}));

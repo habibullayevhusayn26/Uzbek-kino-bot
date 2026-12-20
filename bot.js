@@ -143,6 +143,25 @@ const aiPrompt = {
   }
 };
 
+// Admin panel → «🔊 AI ovozi»: oddiy rejim va sevgilim rejimi uchun Gemini TTS ovozi
+const AI_VOICE_SETTING = 'aiVoices';
+const VOICE_LISTS = {
+  normal: ['Zephyr', 'Kore', 'Leda', 'Aoede', 'Callirrhoe', 'Autonoe', 'Despina', 'Erinome', 'Laomedeia', 'Achernar', 'Gacrux', 'Pulcherrima', 'Vindemiatrix', 'Sulafat'],
+  role: ['Leda', 'Achernar', 'Vindemiatrix', 'Despina']
+};
+let aiVoices = {};
+const aiVoice = {
+  lists: VOICE_LISTS,
+  get: (kind) => aiVoices[kind] || (kind === 'role' ? 'Leda' : String(process.env.GEMINI_TTS_VOICE || 'Kore')),
+  async set(kind, voice) {
+    if (!VOICE_LISTS[kind]?.includes(voice)) throw new Error('Noma’lum ovoz');
+    const next = { ...aiVoices, [kind]: voice };
+    await storage.setSetting(AI_VOICE_SETTING, next);
+    aiVoices = next;
+  },
+  sample: (ctx, kind) => aiChat.voiceSample(ctx, kind) // namuna ovozli xabar
+};
+
 const aiKeys = {
   list() {
     const fromEnv = new Set(GEMINI_KEYS);
@@ -338,7 +357,8 @@ registerAdminPanel(bot, {
   get aliasWorker() { return aliasWorker; },
   qualities: QUALITIES,
   aiKeys, // «🔑 Gemini kalitlari» bo'limi
-  aiPrompt // «🧠 AI ko‘rsatmasi» bo'limi
+  aiPrompt, // «🧠 AI ko‘rsatmasi» bo'limi
+  aiVoice // «🔊 AI ovozi» bo'limi
 });
 
 // AI yordamchi adminlarga botning ichki ma'lumotlarini ham aytadi (faqat shaxsiy chatda).
@@ -392,6 +412,7 @@ const aiChat = registerAiChat(bot, {
   // rasm chizish (Cloudflare Workers AI) — CF_ACCOUNT_ID va CF_AI_TOKEN bo'lsa
   publicUrl: BOT_MODE === 'webhook' ? PUBLIC_URL : '', // guest mode'da chizilgan rasm shu manzildan beriladi
   getCustomPrompt: () => aiCustomPrompt, // admin panelda yozilgan ko'rsatma
+  getVoice: (kind) => aiVoice.get(kind), // admin panelda tanlangan ovoz
   storage, // uzoq muddatli xotira: ism, xarakter, iltimoslar, suhbat (server qayta ishga tushsa ham)
   // sevimlilar — shaxsiy tavsiyalar uchun
   getUserMovies: async (userId) => (await storage.getFavorites(userId)).map(findByCode).filter(Boolean).slice(-15).map((m) => `${m.title}${m.year ? ` (${m.year})` : ''}`),
@@ -574,6 +595,8 @@ async function main() {
   await storage.init();
   await loadPanelKeys();
   aiCustomPrompt = String((await storage.getSetting(AI_PROMPT_SETTING).catch(() => '')) || '');
+  const savedVoices = await storage.getSetting(AI_VOICE_SETTING).catch(() => null);
+  if (savedVoices && typeof savedVoices === 'object') aiVoices = savedVoices;
   await reloadMovies();
   search.rebuild();
 

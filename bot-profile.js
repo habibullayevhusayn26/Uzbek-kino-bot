@@ -14,7 +14,7 @@ const PROFILE = {
     '',
     '🔎 Kino nomini yoki kodini yozing — darhol topib beraman',
     '✨ AI qidiruv: syujetini tasvirlab bering, kinoni o‘zim topaman',
-    '🤖 AI yordamchi: savollarga javob beraman, rasmlarni ham tushunaman 🖼',
+    '🤖 AI yordamchi: savollarga javob beraman, rasm yoki video parchadan kinoni topaman 🎞',
     '🎭 Janrlar, ⭐ reyting, 🆕 yangi kinolar, 🎲 tasodifiy kino',
     '📱 Mini App: qulay katalog va to‘g‘ridan-to‘g‘ri tomosha',
     '',

@@ -193,7 +193,10 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     throw lastError || new Error('Gemini ishlamadi');
   }
 
-  return { analyze, generateAliases, chat, get model() { return workingModel || models[0]; } };
+  // Qisqa JSON savol (masalan, foydalanuvchi maqsadini aniqlash)
+  const askJson = (prompt, options) => ask(prompt, options);
+
+  return { analyze, generateAliases, chat, askJson, get model() { return workingModel || models[0]; } };
 }
 
 module.exports = { createGemini, extractJson };

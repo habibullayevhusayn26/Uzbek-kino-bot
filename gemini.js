@@ -157,7 +157,8 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
 
   // Erkin suhbat (AI yordamchi): history = [{ role: 'user'|'model', text, image? }], oddiy matn qaytaradi
   const chatConfigs = [
-    { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'low' } },
+    // 'minimal' fikrlash — javob ~2x tezroq (o'lchov: low ≈ 5-6 s, minimal ≈ 3 s)
+    { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'minimal' } },
     { temperature: 0.7, maxOutputTokens: 4096 }
   ];
   let chatModel = null;

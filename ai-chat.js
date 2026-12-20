@@ -229,9 +229,11 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       return sendAnswer(ctx, text || '🎨', markup);
     } catch (error) {
       console.warn('Rasm chizilmadi:', error.message);
-      const note = error.limit ? '😅 Bugungi rasm chizish limiti tugadi. Ertaga yana chizaman! 🎨'
+      let note = error.limit ? '😅 Bugungi rasm chizish limiti tugadi. Ertaga yana chizaman! 🎨'
         : error.refused ? '🙅 Bunday rasm chizmayman.'
         : '😔 Rasmni chiza olmadim. Birozdan keyin yana so‘rab ko‘ring.';
+      // adminga aniq sabab (masalan, Render'dagi kalit xatosi) — sirlar emas, faqat xato matni
+      if (admin && !error.limit && !error.refused) note += `\n(admin uchun sabab: ${String(error.name === 'AbortError' ? 'Cloudflare 30 s ichida javob bermadi' : error.message).slice(0, 200)})`;
       return sendAnswer(ctx, [text, note].filter(Boolean).join('\n\n'), markup);
     } finally {
       clearInterval(uploading);

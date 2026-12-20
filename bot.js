@@ -392,6 +392,32 @@ bot.action(/^genre:(.+)$/i, async (ctx) => {
   await ctx.reply(`${genre} janri:`, listKeyboard(page.items, page.page, 'genre', page.totalPages));
 });
 
+// Telegram'ga darhol 200 qaytaramiz, update'ni fonda ishlaymiz. Aks holda uzoq javoblarda
+// (AI, rasm chizish) Telegram kutmay xabarni qayta yuboradi → "Oldingi savolingizga javob yozyapman".
+async function fastWebhook(req, res) {
+  if (req.headers['x-telegram-bot-api-secret-token'] !== WEBHOOK_SECRET) {
+    res.writeHead(403);
+    return res.end();
+  }
+  let update;
+  try {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 1e6) throw new Error('juda katta');
+      chunks.push(chunk);
+    }
+    update = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    res.writeHead(400);
+    return res.end();
+  }
+  res.writeHead(200);
+  res.end();
+  bot.handleUpdate(update).catch((error) => console.error('Update xatosi:', error.message));
+}
+
 bot.catch((error, ctx) => {
   console.error('Bot xatosi:', error);
   ctx?.reply('Xatolik yuz berdi. Keyinroq qayta urinib ko‘ring.').catch(() => {});
@@ -451,7 +477,7 @@ async function main() {
     search,
     aiSearch,
     webhook: BOT_MODE === 'webhook'
-      ? { path: WEBHOOK_PATH, handler: bot.webhookCallback(WEBHOOK_PATH, { secretToken: WEBHOOK_SECRET }) }
+      ? { path: WEBHOOK_PATH, handler: fastWebhook }
       : null
   });
   reindexServer = server.reindex;

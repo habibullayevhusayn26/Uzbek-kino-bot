@@ -128,6 +128,21 @@ async function loadPanelKeys() {
   if (gemini.keyCount > 1) console.log(`Gemini: ${gemini.keyCount} ta API kalit ulandi.`);
   if (!gemini.enabled) console.warn('Gemini kaliti yo‘q — qidiruv AI’siz ishlaydi. Admin panel → «🔑 Gemini kalitlari» orqali qo‘shing.');
 }
+// Admin panel → «🧠 AI ko‘rsatmasi»: AI barcha foydalanuvchilarga shu ko'rsatma bo'yicha ishlaydi
+const AI_PROMPT_SETTING = 'aiPrompt';
+const AI_PROMPT_MAX = 3000;
+let aiCustomPrompt = '';
+const aiPrompt = {
+  max: AI_PROMPT_MAX,
+  get: () => aiCustomPrompt,
+  async set(text) {
+    const value = String(text || '').trim().slice(0, AI_PROMPT_MAX);
+    await storage.setSetting(AI_PROMPT_SETTING, value);
+    aiCustomPrompt = value;
+    return value;
+  }
+};
+
 const aiKeys = {
   list() {
     const fromEnv = new Set(GEMINI_KEYS);
@@ -322,7 +337,8 @@ registerAdminPanel(bot, {
   reloadMovies: () => reloadMovies(),
   get aliasWorker() { return aliasWorker; },
   qualities: QUALITIES,
-  aiKeys // «🔑 Gemini kalitlari» bo'limi
+  aiKeys, // «🔑 Gemini kalitlari» bo'limi
+  aiPrompt // «🧠 AI ko‘rsatmasi» bo'limi
 });
 
 // AI yordamchi adminlarga botning ichki ma'lumotlarini ham aytadi (faqat shaxsiy chatda).
@@ -375,6 +391,7 @@ const aiChat = registerAiChat(bot, {
   adminInfo, // ... va botning ichki ma'lumotlarini aytadi
   // rasm chizish (Cloudflare Workers AI) — CF_ACCOUNT_ID va CF_AI_TOKEN bo'lsa
   publicUrl: BOT_MODE === 'webhook' ? PUBLIC_URL : '', // guest mode'da chizilgan rasm shu manzildan beriladi
+  getCustomPrompt: () => aiCustomPrompt, // admin panelda yozilgan ko'rsatma
   storage, // uzoq muddatli xotira: ism, xarakter, iltimoslar, suhbat (server qayta ishga tushsa ham)
   // sevimlilar — shaxsiy tavsiyalar uchun
   getUserMovies: async (userId) => (await storage.getFavorites(userId)).map(findByCode).filter(Boolean).slice(-15).map((m) => `${m.title}${m.year ? ` (${m.year})` : ''}`),
@@ -556,6 +573,7 @@ const movieStore = {
 async function main() {
   await storage.init();
   await loadPanelKeys();
+  aiCustomPrompt = String((await storage.getSetting(AI_PROMPT_SETTING).catch(() => '')) || '');
   await reloadMovies();
   search.rebuild();
 

@@ -10,7 +10,7 @@ const FIELD_KEY = { title: 'title', video: 'videoUrl', poster: 'poster', year: '
 const OPTIONAL = new Set(['poster', 'year', 'rating', 'genres', 'quality', 'description']);
 
 function registerAdminPanel(bot, deps) {
-  const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities, aiKeys } = deps;
+  const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities, aiKeys, aiPrompt } = deps;
   // userId -> { mode: 'add'|'edit'|'delete'|'editpick', step, data, code }
   const sessions = new Map();
 
@@ -26,6 +26,7 @@ function registerAdminPanel(bot, deps) {
       [Markup.button.callback('🔄 Qayta yuklash', 'adm:reload')]
     ];
     if (aiKeys) rows[2].push(Markup.button.callback('🔑 Gemini kalitlari', 'adm:keys'));
+    if (aiPrompt) rows.push([Markup.button.callback('🧠 AI ko‘rsatmasi', 'adm:aiprompt')]);
     if (webApp.enabled) rows.push([Markup.button.webApp('🖥 Mini App admin panel', `${webApp.url}/?admin=1`)]);
     return Markup.inlineKeyboard(rows);
   }
@@ -74,6 +75,40 @@ function registerAdminPanel(bot, deps) {
     rows.push([Markup.button.callback('➕ Kalit qo‘shish', 'adm:keyadd'), Markup.button.callback('🔄 Yangilash', 'adm:keys')]);
     rows.push([Markup.button.callback('⬅️ Admin menyu', 'adm:menu')]);
     return ctx.reply(text, { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...Markup.inlineKeyboard(rows) });
+  }
+
+  // ---------- AI ko'rsatmasi (hamma foydalanuvchilar uchun) ----------
+  async function showAiPrompt(ctx, note = '') {
+    const current = aiPrompt.get();
+    const body = current
+      ? `Hozirgi ko‘rsatma (${current.length}/${aiPrompt.max} belgi):\n<blockquote expandable>${esc(current)}</blockquote>`
+      : 'Hozircha ko‘rsatma yo‘q — AI odatiy uslubda ishlayapti.';
+    const rows = [[Markup.button.callback(current ? '✏️ Almashtirish' : '✏️ Ko‘rsatma yozish', 'adm:aipromptset')]];
+    if (current) {
+      rows[0].push(Markup.button.callback('➕ Qo‘shimcha', 'adm:aipromptadd'));
+      rows.push([Markup.button.callback('🗑 O‘chirish', 'adm:aipromptdel')]);
+    }
+    rows.push([Markup.button.callback('⬅️ Admin panel', 'adm:menu')]);
+    return ctx.reply(
+      `${note ? `${note}\n\n` : ''}🧠 <b>AI ko‘rsatmasi</b>\nBu yerda yozganingiz bo‘yicha AI <b>barcha foydalanuvchilarga</b> javob beradi: xarakteri, uslubi, nimani gapirishi, nimani qilmasligi.\n\n${body}`,
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+    );
+  }
+
+  async function handleAiPromptInput(ctx, session) {
+    const text = String(ctx.message.text || '').trim();
+    if (!text) return ctx.reply('❗ Ko‘rsatmani matn qilib yuboring.', Markup.inlineKeyboard([[cancelBtn]]));
+    const next = session.append && aiPrompt.get() ? `${aiPrompt.get()}\n${text}` : text;
+    if (next.length > aiPrompt.max) {
+      return ctx.reply(`❗ Juda uzun: ${next.length} belgi. Eng ko‘pi ${aiPrompt.max} belgi — qisqartirib yuboring.`, Markup.inlineKeyboard([[cancelBtn]]));
+    }
+    sessions.delete(ctx.from.id);
+    try {
+      await aiPrompt.set(next);
+    } catch (error) {
+      return ctx.reply(`❗ Saqlanmadi: ${esc(error.message)}`, { parse_mode: 'HTML' });
+    }
+    return showAiPrompt(ctx, '✅ Saqlandi! Endi AI hamma foydalanuvchilarga shu ko‘rsatma bo‘yicha javob beradi.');
   }
 
   async function handleKeyInput(ctx) {
@@ -391,6 +426,26 @@ function registerAdminPanel(bot, deps) {
       case 'keys':
         sessions.delete(userId);
         return aiKeys ? showKeys(ctx) : null;
+      case 'aiprompt':
+        sessions.delete(userId);
+        return aiPrompt ? showAiPrompt(ctx) : null;
+      case 'aipromptset':
+      case 'aipromptadd':
+        if (!aiPrompt) return null;
+        sessions.set(userId, { mode: 'aiprompt', append: action === 'aipromptadd' });
+        return ctx.reply(
+          action === 'aipromptadd'
+            ? '➕ Ko‘rsatmaga qo‘shiladigan matnni yuboring.'
+            : '✏️ AI qanday ishlashini yozing. Masalan:\n\n<i>«Sening isming Kinochi. Hammaga «sen» deb, do‘stona va hazil bilan gapir. Javoblar juda qisqa bo‘lsin. Har javob oxirida bitta kino tavsiya qil. Siyosat haqida gapirma.»</i>\n\n' + `Eng ko‘pi ${aiPrompt.max} belgi.`,
+          { parse_mode: 'HTML', ...Markup.inlineKeyboard([[cancelBtn]]) }
+        );
+      case 'aipromptdel':
+        if (!aiPrompt) return null;
+        return ctx.reply('🗑 AI ko‘rsatmasini o‘chiraymi? AI odatiy uslubiga qaytadi.', Markup.inlineKeyboard([[Markup.button.callback('🗑 Ha, o‘chirish', 'adm:aipromptdelyes'), Markup.button.callback('⬅️ Yo‘q', 'adm:aiprompt')]]));
+      case 'aipromptdelyes':
+        if (!aiPrompt) return null;
+        await aiPrompt.set('');
+        return showAiPrompt(ctx, '🗑 Ko‘rsatma o‘chirildi.');
       case 'keyadd':
         if (!aiKeys) return null;
         sessions.set(userId, { mode: 'keyadd' });
@@ -531,6 +586,7 @@ function registerAdminPanel(bot, deps) {
     if (session.mode === 'add' || session.mode === 'edit') return handleStepInput(ctx, session);
     if (session.mode === 'delete' || session.mode === 'editpick') return handleFindInput(ctx, session);
     if (session.mode === 'keyadd' && ctx.message.text) return handleKeyInput(ctx);
+    if (session.mode === 'aiprompt' && ctx.message.text) return handleAiPromptInput(ctx, session);
     return next2();
   });
 }

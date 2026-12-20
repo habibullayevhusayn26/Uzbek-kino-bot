@@ -231,6 +231,45 @@ registerAdminPanel(bot, {
   qualities: QUALITIES
 });
 
+// AI yordamchi adminlarga botning ichki ma'lumotlarini ham aytadi (faqat shaxsiy chatda).
+// Token, API kalitlar va baza paroli bu yerga HECH QACHON qo'shilmaydi.
+let adminInfoCache = { at: 0, text: '' };
+async function adminInfo() {
+  if (Date.now() - adminInfoCache.at < 60000) return adminInfoCache.text;
+  const top = (map, n) => [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, n).map(([k, v]) => `${k}: ${v}`).join(', ');
+  const hosts = new Map();
+  const genres = new Map();
+  let noVideo = 0;
+  let suspiciousYear = 0;
+  const thisYear = new Date().getFullYear();
+  for (const m of movies) {
+    const url = candidateUrls(m)[0];
+    if (!url) noVideo++;
+    else {
+      let host = 'boshqa';
+      try { host = new URL(url).hostname.replace(/^www\./, ''); } catch {}
+      hosts.set(host, (hosts.get(host) || 0) + 1);
+    }
+    for (const g of String(m.genre || '').split(',').map((x) => x.trim()).filter(Boolean)) genres.set(g, (genres.get(g) || 0) + 1);
+    if (Number(m.year) >= thisYear) suspiciousYear++;
+  }
+  const s = await storage.stats().catch(() => null);
+  const newest = [...movies].sort((a, b) => String(b.createdTime || '').localeCompare(String(a.createdTime || ''))).slice(0, 5)
+    .map((m) => `${m.title} (${m.year || '?'}, kod ${m.code}, ${String(m.createdTime || '').slice(0, 10)})`).join('; ');
+  const alias = aliasWorker ? aliasWorker.stats() : null;
+  const text = [
+    `Live stats: movies ${movies.length}${s ? `, users ${s.users}, favorites ${s.favorites}` : ''}.`,
+    `Storage: ${storage.kind === 'mongodb' ? 'MongoDB' : 'JSON file'}. Bot mode: ${BOT_MODE}. Mini App: ${webAppEnabled ? WEBAPP_URL : 'off'}. AI model: ${gemini ? gemini.model : 'off'}. Admins: ${adminIds.size}.`,
+    `Video sources (host: movies): ${top(hosts, 10)}${noVideo ? `; without a video link: ${noVideo}` : ''}.`,
+    `Top genres: ${top(genres, 10)}.`,
+    `Movies whose year is ${thisYear}+ (often the upload year, may be wrong): ${suspiciousYear}.`,
+    alias ? `Alternative titles (AI aliases): ${alias.total - alias.pending}/${alias.total} done, ${alias.pending} pending${alias.running ? ', running now' : ''}.` : 'Alternative titles worker: off.',
+    `Newest movies: ${newest}.`
+  ].join('\n');
+  adminInfoCache = { at: Date.now(), text };
+  return text;
+}
+
 // AI yordamchi (Gemini): suhbat rejimi faqat botda, Mini App'da yo'q
 const aiChat = registerAiChat(bot, {
   gemini,
@@ -239,6 +278,7 @@ const aiChat = registerAiChat(bot, {
   search, // AI tavsiya qilgan kinolarni katalogdan topish
   webApp: { enabled: webAppEnabled, url: WEBAPP_URL },
   isAdmin, // adminlarga AI admin panelni ham tushuntiradi
+  adminInfo, // ... va botning ichki ma'lumotlarini aytadi
   menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });
 

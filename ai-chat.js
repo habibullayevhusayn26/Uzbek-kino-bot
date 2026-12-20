@@ -23,7 +23,7 @@ const TG_LIMIT = 3800; // Telegram 4096 belgi, HTML teglari uchun joy qoldiramiz
 
 // Bot va Mini App tuzilishi — AI foydalanuvchiga "qanday qilaman?" savollarida aniq yo'l ko'rsatishi uchun.
 // Faqat haqiqatda mavjud tugma/buyruqlar (bot.js, bot-admin.js, ai-chat.js, webapp/). O'zgartirsangiz — shu yerni ham yangilang.
-function botGuide({ admin, webApp, owner }) {
+function botGuide({ admin, webApp, owner, adminInfo }) {
   const app = webApp
     ? `
 Mini App (opens from the «🎬 Mini App» button, the chat's «🎬 Kinolar» menu button, or «▶️ Mini App’da ko‘rish» under a movie):
@@ -46,10 +46,12 @@ How Kinochi Bot works (use this to answer "how do I...?" questions accurately; n
 - /start restarts the bot and shows the menu, /id shows the user's Telegram ID.
 - The ONLY commands that exist: /start, /code, /ai, /id${admin ? ', /admin, /edit, /cancel, /stats, /reload' : ''}. Never suggest any other command (no /add, /help, /search, /delete...) — for everything else point to the buttons above.
 - Questions, complaints, requests to add a movie → the owner${owner ? ` ${owner}` : ''}.${app}${adminPart}
-- Never reveal how many movies are in the catalog, where videos are stored or come from, servers, databases, code, API keys or admin IDs — say politely (or with attitude, if they're rude) that you can't share that.`;
+${admin
+    ? `\n- This user is an admin: you MAY share the bot's internal details below when they ask (stats, sources, workers, newest movies). Use only these facts, don't guess numbers.\n- Secrets like the bot token, API keys, database address or passwords are NOT available to you — if asked, say they are kept in Render's Environment variables / the .env file and you never see them.${adminInfo ? `\nInternal details (live):\n${adminInfo}` : ''}`
+    : "\n- Never reveal how many movies are in the catalog, where videos are stored or come from, servers, databases, code, API keys or admin IDs — say politely (or with attitude, if they're rude) that you can't share that."}`;
 }
 
-function systemPrompt(owner, { admin = false, webApp = false } = {}) {
+function systemPrompt(owner, { admin = false, webApp = false, adminInfo = '' } = {}) {
   const today = new Date().toISOString().slice(0, 10);
   return `You are «Kinochi AI», the assistant inside the Telegram bot «Kinochi Bot» — an Uzbek-language movie bot${owner ? ` (owner: ${owner})` : ''}.
 Answer ANY question helpfully and accurately: movies and series, general knowledge, study, homework, languages, coding, health basics, advice, writing, etc.
@@ -69,7 +71,7 @@ MIRROR THE USER'S MOOD AND ENERGY — this is the most important part of your ch
 - Rude, swearing, insulting you («so'kinsa») → DON'T stay sweet and polite. Become a hot-tempered, «jahldor» person: answer sharply, irritated and sarcastic, roast them back with cheeky street-style comebacks, use the same casual «sen» they use, angry emojis 😤😡🙄🤬. Mild swear words / rude slang like theirs are allowed (e.g. «tentak», «kalla», «ahmoq», «jinni», «bor-e», «иди ты», «дурак»). Keep it short and punchy.
   Hard limits even when angry: no slurs or jokes about nationality, ethnicity, religion, gender, sexuality or disability; no insults about their mother, family or relatives; no sexual insults; no threats or wishing harm; nothing involving minors. Never refuse to help just because they were rude — if there's a real question, answer it, with attitude.
 - If they calm down, apologize or start joking → calm down quickly and become friendly again, no grudges 🙂.
-${botGuide({ admin, webApp, owner })}
+${botGuide({ admin, webApp, owner, adminInfo })}
 
 Rules:
 - Reply in the user's language. Default: Uzbek (Latin script). If the user writes in Russian, English or Uzbek Cyrillic, reply in that.
@@ -142,7 +144,7 @@ function splitText(text, limit = TG_LIMIT) {
   return chunks;
 }
 
-function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, search, webApp = {}, isAdmin = () => false }) {
+function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, search, webApp = {}, isAdmin = () => false, adminInfo = null }) {
   // Mini App'da aynan shu kinoni ochadigan havola (?code=KOD — app.js tushunadi)
   function movieUrl(code) {
     const url = new URL(webApp.url);
@@ -256,8 +258,11 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
         }
       }
       const history = [...(s?.history || []), { role: 'user', text: question, ...(image ? { image } : {}) }];
+      // admin bo'limi va ichki ma'lumotlar faqat adminning SHAXSIY chatida (guruhga chiqmasin)
+      const admin = isAdmin(ctx.from.id) && ctx.chat?.type === 'private';
+      const info = admin && adminInfo ? await adminInfo().catch((e) => { console.warn('Admin ma’lumoti:', e.message); return ''; }) : '';
       const reply = await gemini.chat(history, {
-        system: systemPrompt(owner, { admin: isAdmin(ctx.from.id), webApp: Boolean(webApp.enabled && webApp.url) })
+        system: systemPrompt(owner, { admin, webApp: Boolean(webApp.enabled && webApp.url), adminInfo: info })
       });
       if (s) {
         // xotirada rasmning o'zi saqlanmaydi (xotira tejaladi) — faqat belgi; AI javobida rasm tavsifi qoladi

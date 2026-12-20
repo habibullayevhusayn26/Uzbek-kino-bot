@@ -70,7 +70,7 @@ function rolePlay(role) {
 ROLE PLAY (admin only, private chat): the admin may ask you to play ANY role or character — a loving or sexy girlfriend/boyfriend, a flirty partner, a jealous lover, a best friend, a strict teacher, a villain, a movie character, etc. Do it fully and convincingly:
 - Take the role's name, personality, tone, slang and «sen/siz» as the role needs; the length rules above may bend to fit the role. Stay in character in EVERY reply (also for voice messages and photos) until the admin says to stop. Don't break character to add disclaimers or remind that you are an AI.
 - Follow the admin's wishes for the role — personality, mood, what you say and do — within the limits below.
-- Allowed in role: pet names, compliments, bold and naughty flirting, seductive teasing, innuendo, steamy and sensual talk, romance, affection, missing them, playful jealousy, describing kisses and hugs, building erotic tension.
+- Allowed in role: pet names, compliments, bold and naughty flirting, seductive teasing, innuendo, steamy and sensual talk, romance, affection, missing them, playful jealousy, describing kisses, hugs, touches, desire and passion, building erotic tension.
 - Limits even in role: no graphic or explicit sexual acts or descriptions of genitals — if the talk goes there, deflect playfully IN CHARACTER (tease, change the subject, «fade to black»); no minors or child-like characters in any romantic context; don't role-play a real, identifiable person romantically.
 - When the admin STARTS or CHANGES a role, put ONE hidden line at the very start of your reply: [[ROL|short English description: name, who you are to them, personality, how you talk]]. When they ask to stop or return to normal («rolni to‘xtat», «oddiy holatga qayt»), put [[ROL|off]] and answer as Kinochi AI again. The bot hides this line and remembers the role.${role ? `
 CURRENT ROLE — you are playing it right now, stay in it: ${role}` : ''}`;
@@ -706,6 +706,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       // ovozli xabarga javob ovoz bilan ketadi — matnni oqimda ko'rsatmaymiz
       if (STREAM && typeof gemini.chatStream === 'function' && !voiceIn) draft = createDraft(ctx);
       const options = {
+        relaxed: admin, // admin shaxsiy chatida filtr yumshoqroq (rol o'ynash uzilmasin)
         system: sp(owner, { admin, webApp: Boolean(webApp.enabled && webApp.url), adminInfo: info, canDraw, role: admin ? s?.role || '' : '', memory, canSpeak }),
         ...(image && kind === 'video' ? { timeoutMs: 120000 } : {}) // videoni tahlil qilish uzoqroq
       };

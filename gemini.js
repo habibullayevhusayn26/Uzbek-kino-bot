@@ -304,7 +304,12 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'minimal' } },
     { temperature: 0.7, maxOutputTokens: 4096 }
   ];
-  async function chat(history, { system, timeoutMs = CHAT_TIMEOUT_MS } = {}) {
+  // relaxed: faqat admin shaxsiy chati — Gemini filtrlarining rasmiy eng yumshoq darajasi
+  // (flirt/ishqiy gaplar bekorga to'xtatilmasin; juda ochiq-oydin narsani Gemini baribir to'xtatadi)
+  const RELAXED_SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_DANGEROUS_CONTENT']
+    .map((category) => ({ category, threshold: 'BLOCK_ONLY_HIGH' }));
+
+  async function chat(history, { system, timeoutMs = CHAT_TIMEOUT_MS, relaxed = false } = {}) {
     // m.image = { mimeType, data (base64) } — Gemini rasmni ham ko'radi
     const contents = history.map((m) => ({
       role: m.role === 'model' ? 'model' : 'user',
@@ -316,6 +321,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     return run('chat', chatConfigs, async (m, key, config) => {
       const body = { contents, generationConfig: config };
       if (system) body.systemInstruction = { parts: [{ text: system }] };
+      if (relaxed) body.safetySettings = RELAXED_SAFETY;
       return (await callText(m, body, timeoutMs, key)).trim();
     });
   }
@@ -357,6 +363,8 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
         while ((nl = buffer.indexOf('\n')) >= 0) { handle(buffer.slice(0, nl).trim()); buffer = buffer.slice(nl + 1); }
       }
       handle(buffer.trim());
+      // filtr javobni yarmida to'xtatgan bo'lsa — uzilgan joyiga «…»
+      if (text.trim() && /SAFETY|PROHIBITED|BLOCKLIST|SPII/.test(String(reason))) return `${text.trimEnd()}…`;
       if (!text.trim()) {
         if (/SAFETY|PROHIBITED|BLOCKLIST|SPII|OTHER/.test(String(reason))) throw Object.assign(new Error(`Gemini javobni to‘xtatdi: ${reason}`), { status: 451, blocked: true });
         throw Object.assign(new Error('Gemini bo‘sh javob qaytardi'), { status: 502 });
@@ -367,7 +375,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     }
   }
 
-  async function chatStream(history, { system, timeoutMs = CHAT_TIMEOUT_MS, onText } = {}) {
+  async function chatStream(history, { system, timeoutMs = CHAT_TIMEOUT_MS, onText, relaxed = false } = {}) {
     const contents = history.map((m) => ({
       role: m.role === 'model' ? 'model' : 'user',
       parts: [
@@ -378,6 +386,7 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     return run('chat', chatConfigs, async (m, key, config) => {
       const body = { contents, generationConfig: config };
       if (system) body.systemInstruction = { parts: [{ text: system }] };
+      if (relaxed) body.safetySettings = RELAXED_SAFETY;
       return (await callStream(m, body, timeoutMs, key, onText)).trim();
     });
   }

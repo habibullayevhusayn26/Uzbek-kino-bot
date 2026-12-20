@@ -204,7 +204,7 @@ bot.use((ctx, next) => {
 bot.start(async (ctx) => {
   await ctx.reply(
     // kinolar soni va baza haqida foydalanuvchiga ma'lumot berilmaydi
-    'Assalomu alaykum! 🎬 Kino nomini, kodini yoki syujetini yozing — topib beraman.',
+    'Assalomu alaykum! 🎬 Kinochi Botga xush kelibsiz. Kino nomini, kodini yoki syujetini yozing — topib beraman.',
     mainKeyboard(ctx.from.id)
   );
 });

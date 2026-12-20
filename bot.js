@@ -253,6 +253,10 @@ installButtonColors(bot.telegram); // barcha tugmalar rangli (Bot API 9.4 style)
 bot.use((ctx, next) => { // har update uchun yangi Telegram obyekti
   installPremiumEmoji(ctx.telegram);
   installButtonColors(ctx.telegram);
+  // Guest mode (Bot API 10.0): bot a'zo bo'lmagan guruhda @zikr qilindi — AI bitta javob beradi
+  if (ctx.update?.guest_message) {
+    return aiChat.handleGuest(ctx.telegram, ctx.update.guest_message).catch((error) => console.warn('Guest javob xatosi:', error.message));
+  }
   // premium ikonkali tugma bosilganda emojisiz matn keladi — asl matnni tiklaymiz ("🎲 Tasodifiy kino")
   const msg = ctx.update?.message;
   if (msg && typeof msg.text === 'string') {
@@ -280,6 +284,12 @@ bot.use((ctx, next) => {
 
 bot.start(async (ctx) => {
   aiChat.stop(ctx.chat.id); // /start — AI suhbat rejimidan chiqaradi
+  // t.me/bot?start=m_KOD — guruhdagi AI javobidagi kino tugmasi: kinoni darhol yuboramiz
+  const deep = /^m_([A-Za-z0-9]+)$/.exec(String(ctx.payload || ''));
+  if (deep && findByCode(deep[1])) {
+    await ctx.reply('🎬 Mana siz so‘ragan kino:', mainKeyboard(ctx.from.id));
+    return sendMovie(ctx, findByCode(deep[1]));
+  }
   await ctx.reply(
     // kinolar soni va baza haqida foydalanuvchiga ma'lumot berilmaydi
     'Assalomu alaykum! 🎬 Kinochi Botga xush kelibsiz. Kino nomini, kodini yoki syujetini yozing — topib beraman.',
@@ -355,6 +365,7 @@ const aiChat = registerAiChat(bot, {
   isAdmin, // adminlarga AI admin panelni ham tushuntiradi
   adminInfo, // ... va botning ichki ma'lumotlarini aytadi
   // rasm chizish (Cloudflare Workers AI) — CF_ACCOUNT_ID va CF_AI_TOKEN bo'lsa
+  publicUrl: BOT_MODE === 'webhook' ? PUBLIC_URL : '', // guest mode'da chizilgan rasm shu manzildan beriladi
   imageGen: createImageGen({ accountId: String(process.env.CF_ACCOUNT_ID || '').trim(), token: String(process.env.CF_AI_TOKEN || '').trim() }),
   menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });
@@ -553,7 +564,8 @@ async function main() {
     aiSearch,
     webhook: BOT_MODE === 'webhook'
       ? { path: WEBHOOK_PATH, handler: fastWebhook }
-      : null
+      : null,
+    extraRoute: (req, res, url) => aiChat.serveGuestImage(req, res, url) // /ai-img/… (guest mode rasmlari)
   });
   reindexServer = server.reindex;
 

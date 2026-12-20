@@ -214,7 +214,9 @@ function startServer({
     async update(movie, fields) { Object.assign(movie, fields); }
   },
   search = createSearch(movies),
-  aiSearch = createAiSearch({ search, gemini: null, getGenres, findByCode })
+  aiSearch = createAiSearch({ search, gemini: null, getGenres, findByCode }),
+  // qo'shimcha yo'l (masalan, /ai-img/… — guest mode rasmlari): true qaytarsa — javob berildi
+  extraRoute = null
 }) {
   const toListItem = (movie) => ({
     code: movie.code,
@@ -580,6 +582,7 @@ function startServer({
       });
       return;
     }
+    if (extraRoute && extraRoute(req, res, url)) return;
     if (url.pathname.startsWith('/api/')) {
       handleApi(req, res, url).catch((error) => {
         console.error('API xatosi:', error);

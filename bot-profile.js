@@ -14,6 +14,7 @@ const PROFILE = {
     '',
     '🔎 Kino nomini yoki kodini yozing — darhol topib beraman',
     '✨ AI qidiruv: syujetini tasvirlab bering, kinoni o‘zim topaman',
+    '🤖 AI yordamchi: istalgan savolingizga javob beraman',
     '🎭 Janrlar, ⭐ reyting, 🆕 yangi kinolar, 🎲 tasodifiy kino',
     '📱 Mini App: qulay katalog va to‘g‘ridan-to‘g‘ri tomosha',
     '',
@@ -45,4 +46,4 @@ async function syncBotProfile(telegram) {
   if (changed.length) console.log(`Bot profili yangilandi: ${changed.join(', ')}`);
 }
 
-module.exports = { PROFILE, syncBotProfile };
+module.exports = { PROFILE, OWNER, syncBotProfile };

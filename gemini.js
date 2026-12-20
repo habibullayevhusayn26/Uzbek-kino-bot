@@ -5,6 +5,7 @@ const API_BASE = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.goo
 const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
 const SEARCH_TIMEOUT_MS = 8000; // qidiruv tez bo'lishi kerak; oshsa — lokal natija
 const BATCH_TIMEOUT_MS = 90000;
+const CHAT_TIMEOUT_MS = 45000; // AI yordamchi uzunroq javob yozishi mumkin
 
 function extractJson(text) {
   const cleaned = String(text || '').replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
@@ -30,13 +31,18 @@ function createGemini({ apiKey, model }) {
   let workingConfig = null;
 
   async function callModel(modelName, prompt, config, timeoutMs) {
+    return extractJson(await callText(modelName, { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: config }, timeoutMs));
+  }
+
+  // Xom so'rov: javob matnini qaytaradi (fikrlash qismlarisiz)
+  async function callText(modelName, body, timeoutMs) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(`${API_BASE}/models/${encodeURIComponent(modelName)}:generateContent`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: config }),
+        body: JSON.stringify(body),
         signal: controller.signal
       });
       const data = await res.json().catch(() => ({}));
@@ -48,7 +54,7 @@ function createGemini({ apiKey, model }) {
       const parts = data.candidates?.[0]?.content?.parts || [];
       const text = parts.filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
       if (!text) throw Object.assign(new Error('Gemini bo‘sh javob qaytardi'), { status: 502 });
-      return extractJson(text);
+      return text;
     } finally {
       clearTimeout(timer);
     }
@@ -135,7 +141,38 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     return result;
   }
 
-  return { analyze, generateAliases, get model() { return workingModel || models[0]; } };
+  // Erkin suhbat (AI yordamchi): history = [{ role: 'user'|'model', text }], oddiy matn qaytaradi
+  const chatConfigs = [
+    { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'low' } },
+    { temperature: 0.7, maxOutputTokens: 4096 }
+  ];
+  let chatModel = null;
+  let chatConfig = null;
+  async function chat(history, { system, timeoutMs = CHAT_TIMEOUT_MS } = {}) {
+    const contents = history.map((m) => ({ role: m.role === 'model' ? 'model' : 'user', parts: [{ text: String(m.text) }] }));
+    const modelList = chatModel ? [chatModel, ...models.filter((m) => m !== chatModel)] : models;
+    let lastError;
+    for (const modelName of modelList) {
+      for (const config of chatConfig ? [chatConfig] : chatConfigs) {
+        try {
+          const body = { contents, generationConfig: config };
+          if (system) body.systemInstruction = { parts: [{ text: system }] };
+          const text = await callText(modelName, body, timeoutMs);
+          chatModel = modelName;
+          chatConfig = config;
+          return text.trim();
+        } catch (error) {
+          lastError = error;
+          if (error.status === 404) break; // model yo'q — keyingisi
+          if (error.status === 400) continue; // sozlama qabul qilinmadi — soddarog'i
+          throw error; // kalit, limit (429), tarmoq yoki timeout
+        }
+      }
+    }
+    throw lastError || new Error('Gemini ishlamadi');
+  }
+
+  return { analyze, generateAliases, chat, get model() { return workingModel || models[0]; } };
 }
 
 module.exports = { createGemini, extractJson };

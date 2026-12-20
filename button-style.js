@@ -5,7 +5,7 @@
 const RULES = [
   [/^(🗑|❌)/u, 'danger'],
   [/^(⭐|➕|✅|➡️ Baribir|🎲|🎭)/u, 'success'],
-  [/^(🎬|▶️|🖥|📥|🔎|🆕|✏️|➡️|🔁|👁|📊|🔄|⬅️|⏭|🧹|🛠)/u, 'primary']
+  [/^(🤖|🎬|▶️|🖥|📥|🔎|🆕|✏️|➡️|🔁|👁|📊|🔄|⬅️|⏭|🧹|🛠)/u, 'primary']
 ];
 
 function styleFor(text) {

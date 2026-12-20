@@ -10,7 +10,8 @@ const { createAliasWorker } = require('./aliases');
 const { registerAdminPanel } = require('./bot-admin');
 const { QUALITIES } = require('./admin');
 const { installButtonColors } = require('./button-style');
-const { syncBotProfile } = require('./bot-profile');
+const { syncBotProfile, OWNER } = require('./bot-profile');
+const { registerAiChat, BTN_OPEN: AI_BUTTON } = require('./ai-chat');
 
 const token = process.env.BOT_TOKEN;
 if (!token) {
@@ -75,6 +76,7 @@ function mainKeyboard(userId) {
     ...rows,
     ['🔎 Kino qidirish', '🎲 Tasodifiy kino'],
     ['🆕 Yangi kinolar', '🎭 Janrlar'],
+    ...(gemini ? [[AI_BUTTON]] : []), // AI yordamchi — faqat botda
     bottom
   ]).resize();
 }
@@ -203,6 +205,7 @@ bot.use((ctx, next) => {
 });
 
 bot.start(async (ctx) => {
+  aiChat.stop(ctx.chat.id); // /start — AI suhbat rejimidan chiqaradi
   await ctx.reply(
     // kinolar soni va baza haqida foydalanuvchiga ma'lumot berilmaydi
     'Assalomu alaykum! 🎬 Kinochi Botga xush kelibsiz. Kino nomini, kodini yoki syujetini yozing — topib beraman.',
@@ -226,6 +229,14 @@ registerAdminPanel(bot, {
   reloadMovies: () => reloadMovies(),
   get aliasWorker() { return aliasWorker; },
   qualities: QUALITIES
+});
+
+// AI yordamchi (Gemini): suhbat rejimi faqat botda, Mini App'da yo'q
+const aiChat = registerAiChat(bot, {
+  gemini,
+  mainKeyboard,
+  owner: OWNER,
+  menuButtons: ['🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar', '⭐ Sevimlilar', '🛠 Admin panel']
 });
 
 bot.command('id', (ctx) => ctx.reply(`Sizning Telegram ID: ${ctx.from.id}`));

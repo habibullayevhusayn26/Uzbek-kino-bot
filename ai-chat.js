@@ -18,6 +18,13 @@ const DEFAULT_IMAGE_QUESTION = 'Bu rasmda nima bor? Agar kino posteri yoki kadri
 const MAX_VIDEO = 14 * 1024 * 1024;
 const DEFAULT_VIDEO_QUESTION = 'Bu video qaysi kino yoki serialdan? Kinoni toping.';
 const PENDING_VIDEO_TTL = 10 * 60 * 1000;
+// Ovoz: ovozli xabar (5 daqiqagacha) va audio fayllar (qo'shiq/sahna ovozidan kino topish)
+const MAX_AUDIO = 10 * 1024 * 1024;
+const MAX_VOICE_SECONDS = 5 * 60;
+const AUDIO_MIME = { 'audio/ogg': 'audio/ogg', 'audio/opus': 'audio/ogg', 'audio/mpeg': 'audio/mp3', 'audio/mp3': 'audio/mp3', 'audio/wav': 'audio/wav', 'audio/x-wav': 'audio/wav', 'audio/wave': 'audio/wav', 'audio/aac': 'audio/aac', 'audio/x-aac': 'audio/aac', 'audio/flac': 'audio/flac', 'audio/x-flac': 'audio/flac' };
+const VOICE_QUESTION = '[🎤 voice message — first write [[MATN|...]], then reply in the SAME language that is spoken in this audio]'; // AI javob tilini ovozdan oladi
+// AI ovozli xabar matnini javob boshida shunday qaytaradi (foydalanuvchiga ko'rinmaydi, xotiraga yoziladi)
+const TRANSCRIPT_RE = /\[\[\s*MATN\s*\|([\s\S]*?)\]\]\s*/i;
 // Gemini qabul qiladigan video turlari (Telegram'dagi nomi → Gemini nomi)
 const VIDEO_MIME = { 'video/mp4': 'video/mp4', 'video/quicktime': 'video/mov', 'video/mov': 'video/mov', 'video/mpeg': 'video/mpeg', 'video/webm': 'video/webm', 'video/x-msvideo': 'video/avi', 'video/avi': 'video/avi', 'video/3gpp': 'video/3gpp', 'video/x-flv': 'video/x-flv', 'video/x-ms-wmv': 'video/wmv' };
 // Tez yo'l: izohda aniq "qaysi kino?" so'rovi bo'lsa — AI'dan so'ramasdan ko'ramiz
@@ -107,6 +114,11 @@ Images:
 - If it's a movie poster, frame or screenshot, try to identify the movie (title, text on the poster, scene, characters) and add the [[KINO|...]] line as above. If you're not sure, say so honestly and give your best guesses.
 - You can read and translate text in images, solve homework problems shown in photos, explain charts, etc.
 - Don't identify ordinary private people from their face. Well-known actors in a movie scene/poster are fine.
+Voice messages and audio:
+- The user may send a voice message instead of typing. Listen carefully and reply exactly as if they had typed it (mood mirroring, length rules, movie tags). Reply in the language SPOKEN in the audio (English speech → English reply, Russian → Russian), not the language of these notes.
+- ALWAYS start your reply to a voice message with one hidden line: [[MATN|what the user said, word for word, in their language]] — then your normal answer. The bot hides this line.
+- If the audio is a song, soundtrack or a movie scene and the user wants the movie, try to identify it (add [[KINO|...]]); if you can't, say so honestly.
+- If the audio is unclear or silent, say you couldn't hear it well and ask to repeat.
 Videos:
 - You watch videos ONLY to find out which movie/series a clip is from. When you receive a video, say which movie it is in 1–2 sentences and add the [[KINO|...]] line; if you can't tell, say so honestly and give your best guesses.
 - If the user wants anything else from a video (describe it, rate it, translate or summarize it, check something, laugh at it...), firmly and stubbornly refuse: you don't watch videos except to find a movie («videoni ko‘rmayman»). Stay in your mood-mirroring character, 1–2 sentences, and say they can send a clip if they want to find a movie.
@@ -262,6 +274,11 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       tooBig: '😅 Video juda katta ekan. Kinodan qisqa parcha yuboring (14 MB gacha, 10–60 soniya yetarli).',
       failed: '😔 Videoni ocha olmadim. Yana bir marta yuborib ko‘rasizmi?',
       saved: '[🎞 Foydalanuvchi kinoni topish uchun video yubordi]'
+    },
+    audio: {
+      tooBig: '😅 Ovozli xabar juda uzun ekan. 5 daqiqagacha qilib yuboring 🎤',
+      failed: '😔 Ovozli xabarni ocha olmadim. Yana bir marta yuborib ko‘rasizmi?',
+      saved: '[🎤 Ovozli xabar]'
     }
   };
 
@@ -294,13 +311,18 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
         system: systemPrompt(owner, { admin, webApp: Boolean(webApp.enabled && webApp.url), adminInfo: info }),
         ...(image && kind === 'video' ? { timeoutMs: 120000 } : {}) // videoni tahlil qilish uzoqroq
       });
+      // ovozli xabar matni: [[MATN|...]] — javobdan olib tashlanadi, xotiraga yoziladi
+      const transcript = (reply.match(TRANSCRIPT_RE)?.[1] || '').trim().slice(0, MAX_INPUT);
+      const cleanReply = reply.replace(TRANSCRIPT_RE, '').trim() || '🙂';
       if (s) {
-        // xotirada rasm/videoning o'zi saqlanmaydi (xotira tejaladi) — faqat belgi; AI javobida tavsifi qoladi
-        const saved = image ? { role: 'user', text: `${MEDIA_TEXT[kind].saved} ${question}` } : history.at(-1);
-        s.history = [...history.slice(0, -1), saved, { role: 'model', text: reply }].slice(-MAX_TURNS);
+        // xotirada rasm/video/ovozning o'zi saqlanmaydi (xotira tejaladi) — faqat belgi (ovozda — aytilgan matn)
+        const saved = !image ? history.at(-1)
+          : kind === 'audio' ? { role: 'user', text: `${MEDIA_TEXT.audio.saved} ${transcript || question}` }
+          : { role: 'user', text: `${MEDIA_TEXT[kind].saved} ${question}` };
+        s.history = [...history.slice(0, -1), saved, { role: 'model', text: cleanReply }].slice(-MAX_TURNS);
         s.at = Date.now();
       }
-      const { text, markup } = attachMovies(ctx, reply);
+      const { text, markup } = attachMovies(ctx, cleanReply);
       // inline tugmalar bo'lsa — ular; aks holda suhbat klaviaturasi (u baribir ochiq qoladi)
       await sendAnswer(ctx, text, markup || (s ? chatKeyboard() : undefined));
     } catch (error) {
@@ -324,7 +346,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     await ctx.reply(
       'Assalomu alaykum! 😊 Men <b>Kinochi AI</b> — sizning yordamchingizman.\n\n' +
       'Kino tanlashda maslahat kerakmi 🍿, darsga yordam, tarjima yoki shunchaki suhbatlashgingiz keldimi — bemalol yozavering! ' +
-      'Rasm yuborsangiz ham ko‘rib beraman 🖼, kinodan video parcha yuborsangiz — qaysi kino ekanini topaman 🎞. Gaplarimizni eslab qolaman 🙂\n\n' +
+      'Yozish erinchoqlik qilsa — ovozli xabar yuboring 🎤. Rasmni ko‘rib beraman 🖼, kinodan video parcha yuborsangiz — qaysi kino ekanini topaman 🎞. Gaplarimizni eslab qolaman 🙂\n\n' +
       `${BTN_NEW} — suhbatni yangidan boshlash\n${BTN_EXIT} — kino qidirishga qaytish`,
       { parse_mode: 'HTML', ...chatKeyboard() }
     );
@@ -376,6 +398,21 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     if (size > MAX_IMAGE) return ctx.reply('😅 Rasm juda katta ekan. Iltimos, 10 MB dan kichikroq rasm yuboring.');
     const question = String(msg.caption || '').trim() || DEFAULT_IMAGE_QUESTION;
     return answer(ctx, question, session(ctx.chat.id), () => downloadMedia(ctx, fileId, mimeType, MAX_IMAGE), 'image');
+  });
+
+  // ---- Ovozli xabarlar va audio fayllar ----
+  bot.on(['voice', 'audio', 'document'], async (ctx, next) => {
+    if (ctx.chat?.type !== 'private' || !gemini) return next();
+    const msg = ctx.message;
+    const media = msg.voice || msg.audio || (/^audio\//i.test(msg.document?.mime_type || '') ? msg.document : null);
+    if (!media) return next();
+    const mimeType = AUDIO_MIME[String(media.mime_type || 'audio/ogg').toLowerCase().split(';')[0]];
+    if (!mimeType) return ctx.reply('😅 Bu audio formatini ocha olmayman. Ovozli xabar yoki MP3 yuboring 🎤');
+    if ((media.duration || 0) > MAX_VOICE_SECONDS || (media.file_size || 0) > MAX_AUDIO) return ctx.reply(MEDIA_TEXT.audio.tooBig);
+    const caption = String(msg.caption || '').trim();
+    const question = caption ? `${VOICE_QUESTION} ${caption}` : VOICE_QUESTION;
+    ctx.sendChatAction('record_voice').catch(() => {});
+    return answer(ctx, question, session(ctx.chat.id), () => downloadMedia(ctx, media.file_id, mimeType, MAX_AUDIO), 'audio');
   });
 
   // ---- Videolar: faqat kino topish uchun ----

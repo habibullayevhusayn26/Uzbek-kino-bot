@@ -10,6 +10,9 @@ const { matchCatalog, extractMovieTags } = require('./catalog-match');
 const BTN_OPEN = '🤖 AI yordamchi';
 const BTN_NEW = '🧹 Yangi suhbat';
 const BTN_EXIT = '⬅️ Chatdan chiqish';
+const { premiumize, registerLabels, isEmojiError, disable: disablePremium } = require('./premium-emoji');
+const { colorize } = require('./button-style');
+registerLabels([BTN_OPEN, BTN_NEW, BTN_EXIT]);
 
 const MAX_INPUT = 3000; // bitta savol uzunligi
 const MAX_IMAGE = 10 * 1024 * 1024; // Gemini'ga yuboriladigan rasm hajmi (bayt)
@@ -209,6 +212,11 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
   // Rasmni Telegram'ga yuklash. Telegraf keep-alive ulanishi Render'da ba'zan uziladi
   // ("socket hang up") — shuning uchun Node'ning o'z fetch'i + tarmoq xatosida 2 marta qayta urinish.
   async function uploadPhoto(ctx, image, extra = {}) {
+    // tugmalar rangi + premium emoji (bu yo'l Telegraf'dan o'tmaydi)
+    if (extra.reply_markup) extra = { ...extra, reply_markup: colorize(extra.reply_markup) };
+    const plain = extra;
+    extra = premiumize('sendPhoto', extra);
+    let premiumError = null;
     const tg = ctx.telegram;
     const root = String(tg.options?.apiRoot || 'https://api.telegram.org').replace(/\/+$/, '');
     for (let attempt = 1; ; attempt++) {
@@ -221,10 +229,15 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
       try {
         const res = await fetch(`${root}/bot${tg.token}/sendPhoto`, { method: 'POST', body: form, signal: AbortSignal.timeout(60000) });
         const data = await res.json().catch(() => ({}));
-        if (data.ok) return data.result;
+        if (data.ok) {
+          if (premiumError) disablePremium(premiumError.response?.description || premiumError.message);
+          return data.result;
+        }
         // Telegram javob berdi, lekin rad etdi (masalan 400) — qayta urinish foyda bermaydi
         throw Object.assign(new Error(data.description || `Telegram HTTP ${res.status}`), { response: { error_code: data.error_code || res.status } });
       } catch (error) {
+        // premium bilan 400 — oddiy variantni sinaymiz; o'tsa, premium o'chiriladi (pastda)
+        if (extra !== plain && isEmojiError(error)) { premiumError = error; extra = plain; attempt--; continue; }
         const retry = !error.response || error.response.error_code >= 500 || error.response.error_code === 429;
         if (!retry || attempt >= 3) {
           // xato matnida token bo'lmasligi uchun (fetch xatolari URL'ni yozmaydi) — xabar qisqa

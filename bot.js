@@ -10,6 +10,7 @@ const { createAliasWorker } = require('./aliases');
 const { registerAdminPanel } = require('./bot-admin');
 const { QUALITIES } = require('./admin');
 const { installButtonColors } = require('./button-style');
+const { installPremiumEmoji, restoreLabel, registerLabels } = require('./premium-emoji');
 const { syncBotProfile, OWNER } = require('./bot-profile');
 const { registerAiChat, BTN_OPEN: AI_BUTTON } = require('./ai-chat');
 const { createImageGen } = require('./image-gen');
@@ -81,6 +82,9 @@ function mainKeyboard(userId) {
     bottom
   ]).resize();
 }
+
+// eski klaviaturalar server qayta ishga tushgandan keyin ham tanilsin
+registerLabels(['🎬 Mini App', '⭐ Sevimlilar', '🛠 Admin panel', '🔎 Kino qidirish', '🎲 Tasodifiy kino', '🆕 Yangi kinolar', '🎭 Janrlar']);
 
 function findByCode(code) {
   return codeIndex.get(String(code || '').trim().toUpperCase());
@@ -186,8 +190,20 @@ function sendMovie(ctx, movie) {
 
 // TELEGRAM_API_ROOT — ixtiyoriy (o'z Bot API serveri yoki test uchun)
 const bot = new Telegraf(token, process.env.TELEGRAM_API_ROOT ? { telegram: { apiRoot: process.env.TELEGRAM_API_ROOT } } : {});
+// premium emoji AVVAL o'rnatiladi: tashqi qatlam (rang) emoji bo'yicha rang qo'yadi, keyin emoji ikonkaga aylanadi
+installPremiumEmoji(bot.telegram);
 installButtonColors(bot.telegram); // barcha tugmalar rangli (Bot API 9.4 style)
-bot.use((ctx, next) => { installButtonColors(ctx.telegram); return next(); }); // har update uchun yangi Telegram obyekti
+bot.use((ctx, next) => { // har update uchun yangi Telegram obyekti
+  installPremiumEmoji(ctx.telegram);
+  installButtonColors(ctx.telegram);
+  // premium ikonkali tugma bosilganda emojisiz matn keladi — asl matnni tiklaymiz ("🎲 Tasodifiy kino")
+  const msg = ctx.update?.message;
+  if (msg && typeof msg.text === 'string') {
+    const original = restoreLabel(msg.text);
+    if (original) msg.text = original;
+  }
+  return next();
+});
 const pendingSearch = new Map();
 
 // Foydalanuvchilarni bazaga yozish (har bir foydalanuvchi uchun soatiga bir martadan ko'p emas)

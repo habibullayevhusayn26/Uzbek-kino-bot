@@ -495,20 +495,23 @@ async function main() {
     aliasWorker.start();
   }
 
-  if (webAppEnabled) {
-    // Chat pastidagi "Menu" tugmasini Mini App'ga aylantirish
-    bot.telegram.setChatMenuButton({
-      menuButton: { type: 'web_app', text: '🎬 Kinolar', web_app: { url: WEBAPP_URL } }
-    }).catch((error) => console.warn('Menu tugmasini o‘rnatib bo‘lmadi:', error.message));
-  }
-
-  // Nom, bio va tavsifni avtomatik tekshirib, farq qilsa qayta yozadi (fonda)
-  if (process.env.BOT_PROFILE !== 'off') syncBotProfile(bot.telegram).catch(() => {});
+  // Menu tugmasi va profil — Telegram bilan aloqa tiklangandan keyin (fonda)
+  const afterConnected = () => {
+    if (webAppEnabled) {
+      // Chat pastidagi "Menu" tugmasini Mini App'ga aylantirish
+      withTelegramRetry('Menu tugmasi', () => bot.telegram.setChatMenuButton({
+        menuButton: { type: 'web_app', text: '🎬 Kinolar', web_app: { url: WEBAPP_URL } }
+      }), 5).catch((error) => console.warn('Menu tugmasini o‘rnatib bo‘lmadi:', error.message));
+    }
+    // Nom, bio va tavsifni avtomatik tekshirib, farq qilsa qayta yozadi
+    if (process.env.BOT_PROFILE !== 'off') syncBotProfile(bot.telegram).catch(() => {});
+  };
 
   const ready = () => {
     console.log(`Kino bot ishga tushdi (${BOT_MODE}). ${movies.length} ta kino yuklandi (${storage.kind}).`);
     if (webAppEnabled) console.log(`Mini App: ${WEBAPP_URL}`);
     else console.log('Mini App tugmasi o‘chiq: .env ga WEBAPP_URL=https://... qo‘shing.');
+    afterConnected();
   };
 
   if (BOT_MODE === 'webhook') {
@@ -519,18 +522,36 @@ async function main() {
   }
 }
 
+// Telegram'ga ulanish vaqtincha bo'lmasa (Render'da ishga tushish paytida bo'lib turadi:
+// "request to api.telegram.org failed, reason: ") — o'chib qolmasdan kutib qayta urinamiz.
+// Telegram aniq rad etsa (401 token xato va h.k.) — qayta urinish foydasiz, darhol xato.
+async function withTelegramRetry(label, fn, maxAttempts = Infinity) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const code = error?.response?.error_code;
+      const transient = !code || code >= 500 || code === 429;
+      if (!transient || attempt >= maxAttempts) throw error;
+      const wait = Math.min(30, 2 * attempt);
+      console.warn(`${label}: Telegram’ga ulanib bo‘lmadi (${error.message.replace(/bot\d+:[^/\s]+/g, 'bot<token>')}). ${wait} s dan keyin qayta urinish (${attempt})...`);
+      await new Promise((resolve) => setTimeout(resolve, wait * 1000));
+    }
+  }
+}
+
 // Webhook: Telegram yangilanishlarni serverga o'zi yuboradi.
 // Bir nechta nusxa bo'lsa ham (masalan, Render deploy paytida) 409 Conflict bo'lmaydi.
 async function startWebhook() {
   if (!PUBLIC_URL.startsWith('https://')) {
     throw new Error('Webhook uchun https:// manzil kerak (WEBHOOK_URL yoki RENDER_EXTERNAL_URL)');
   }
-  bot.botInfo = await bot.telegram.getMe();
+  bot.botInfo = await withTelegramRetry('getMe', () => bot.telegram.getMe());
   // Javoblarni webhook javobi ichida emas, oddiy API orqali yuboramiz:
   // aks holda sendVideo xatosini ushlab, matnli zaxira javobga o'tib bo'lmaydi
   bot.telegram.webhookReply = false;
   const url = `${PUBLIC_URL}${WEBHOOK_PATH}`;
-  await bot.telegram.setWebhook(url, { secret_token: WEBHOOK_SECRET, drop_pending_updates: false });
+  await withTelegramRetry('setWebhook', () => bot.telegram.setWebhook(url, { secret_token: WEBHOOK_SECRET, drop_pending_updates: false }));
   console.log(`Webhook o‘rnatildi: ${url} (@${bot.botInfo.username})`);
 }
 

@@ -27,7 +27,7 @@ const SEARCH_MODEL = process.env.GEMINI_SEARCH_MODEL || 'gemini-3.1-flash-lite';
 // Ovozli javob (matn → nutq). Javob WAV (24 kHz, 16-bit, mono) bo'lib keladi
 const TTS_MODELS = String(process.env.GEMINI_TTS_MODELS || 'gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts,gemini-2.5-flash-preview-tts').split(/[,\s]+/).filter(Boolean);
 const TTS_VOICE = process.env.GEMINI_TTS_VOICE || 'Kore';
-const TTS_TIMEOUT_MS = 30000;
+const TTS_TIMEOUT_MS = 60000; // 1 daqiqalik ovoz ham ulgursin
 
 // 429 xabaridan qancha kutish kerakligini aniqlash ("Please retry in 16h54m30.6s" yoki retryDelay "42s")
 function retryAfterMs(error) {

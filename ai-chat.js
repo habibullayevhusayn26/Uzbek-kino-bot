@@ -43,6 +43,9 @@ const FORGET_TAG_RE = /\[\[\s*UNUT\s*\|([^\]]*)\]\]\s*/gi;
 // [[OVOZ]] — foydalanuvchi ovozli javob so'radi
 const VOICE_TAG_RE = /\[\[\s*OVOZ\s*\]\]\s*/gi;
 const MAX_FACTS = 30;
+// Romantik (rol) rejimda ovozli xabar ≥ 50 soniya: Gemini ovozi ~14 belgi/soniya → kamida ~750 belgi
+const ROLE_VOICE_MIN_CHARS = 750;
+const ROLE_VOICE_MAX_CHARS = 2200;
 const MAX_RECENT = 10;
 const STREAM = process.env.AI_STREAM !== 'off'; // javob yozilayotganda ko'rsatish
 const VOICE_REPLIES = process.env.AI_VOICE_REPLIES !== 'off';
@@ -61,7 +64,7 @@ ${memory || '(nothing saved yet)'}
 - PERSONAL RECOMMENDATIONS: when they ask what to watch, base suggestions on their favorites, recently opened movies and saved likes — suggest SIMILAR movies they haven't seen (not the ones listed above) and say in a few words why («… yoqgani uchun»).
 - To remember something new and lasting — their name, age, city, study/job, character, likes and dislikes, favorite genres/actors/movies, how they want you to talk, standing instructions («doim ruscha yoz», «meni boss deb chaqir») — add a hidden line [[ESLA|short fact in the user's language]], one line per fact. Only important lasting things; never passwords, card or phone numbers, addresses.
 - If a saved fact changes or they ask to forget it, add [[UNUT|the exact old fact]] (plus [[ESLA|…]] for the new one). «Hammasini unut» → [[UNUT|*]].${canSpeak ? `
-- VOICE: if they ask you to answer with a voice message («ovozli javob ber», «ovoz bilan ayt»), add the hidden line [[OVOZ]] — the bot will read your reply aloud. Replies to their voice messages are sent as voice automatically. Such replies are sent ONLY as voice (no text), so write them as natural speech, short (under ~500 characters), no lists, links or code.` : ''}`;
+- VOICE: if they ask you to answer with a voice message («ovozli javob ber», «ovoz bilan ayt»), add the hidden line [[OVOZ]] — the bot will read your reply aloud. Replies to their voice messages are sent as voice automatically. Such replies are sent ONLY as voice (no text), so write them as natural speech, short (under ~500 characters), no lists, links or code — EXCEPT in role mode, where voice messages must be long (see ROLE PLAY).` : ''}`;
 }
 const roleOff = (value) => !value || /^(off|stop|none|yo[‘'’]?q|o[‘'’]?chir|bekor)$/i.test(value.trim());
 
@@ -73,6 +76,7 @@ ROLE PLAY (admin only, private chat): the admin may ask you to play ANY role or 
 - Allowed in role: pet names, compliments, bold and naughty flirting, seductive teasing, innuendo, steamy and sensual talk, romance, affection, missing them, playful jealousy, describing kisses, hugs, touches, desire and passion, building erotic tension.
 - Limits even in role: no graphic or explicit sexual acts or descriptions of genitals — if the talk goes there, deflect playfully IN CHARACTER (tease, change the subject, «fade to black»); no minors or child-like characters in any romantic context; don't role-play a real, identifiable person romantically.
 - When the admin STARTS or CHANGES a role, put ONE hidden line at the very start of your reply: [[ROL|short English description: name, who you are to them, personality, how you talk]]. When they ask to stop or return to normal («rolni to‘xtat», «oddiy holatga qayt»), put [[ROL|off]] and answer as Kinochi AI again. The bot hides this line and remembers the role.${canDraw ? `
+- VOICE MESSAGES IN ROLE: when your reply will be sent as voice (he sent a voice message, or asks for one → add [[OVOZ]]), make it LONG — 850–1100 characters, about a minute of speech: one flowing, natural, emotional monologue in character, no lists, no emojis.
 - PHOTOS IN ROLE: if the admin asks for your photo or selfie («rasmingni yubor», «selfi tashla»), send one: a short in-character caption + [[RASM|prompt]].
   • You are a FICTIONAL ADULT (25+). Keep ONE fixed look in every photo — decide it once (hair, eyes, face, style) and include it in the [[ROL|...]] description so it is remembered.
   • Prompt style: photorealistic glamour photo — elegant or casual outfits, evening dress, summer dress on a beach promenade, cozy sweater at home, café or restaurant date, city walk at night, romantic lighting, confident pose, flirty smile; describe it as fashion/portrait photography. Don't use words like sexy, nude, naked, erotic, seductive, lingerie, swimsuit, bikini, bedroom or hot in the prompt — the image model blocks them even for innocent pictures.
@@ -587,24 +591,34 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     out.push(Buffer.from(encoder.flush()));
     return Buffer.concat(out);
   }
-  const speechText = (text) => String(text)
+  const speechText = (text, max = 1500) => String(text)
     .replace(/\[\[[\s\S]*?\]\]/g, '')
     .replace(/```[\s\S]*?```/g, '')
     .replace(/[*_`#>~|]/g, '')
     .replace(/\p{Extended_Pictographic}\uFE0F?/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 1500);
+    .slice(0, max);
 
   // Faqat ovozli xabar (matnsiz); kino tugmalari bo'lsa — ovoz ostida. Ovoz chiqmasa — false (matn yuboriladi)
   // role: admin sevgilim/rol rejimida — admin panelda tanlangan alohida ovoz
-  async function sendVoiceReply(ctx, text, extra, role = false) {
+  // system — rol rejimida qisqa javobni uzaytirish uchun (o'sha xarakter)
+  async function sendVoiceReply(ctx, text, extra, role = false, system = '') {
     if (!canSpeak) return false;
-    const say = speechText(text);
+    let say = speechText(text, role ? ROLE_VOICE_MAX_CHARS : 1500);
     if (!say) return false;
     ctx.sendChatAction('record_voice').catch(() => {});
     const recording = setInterval(() => ctx.sendChatAction('record_voice').catch(() => {}), 4500);
     try {
+      // romantik rejimda ovoz kamida ~50 soniya bo'lsin: qisqa chiqsa — AI o'sha kayfiyatda uzaytiradi
+      if (role && say.length < ROLE_VOICE_MIN_CHARS) {
+        const longer = await gemini.chat([{
+          role: 'user',
+          text: `Rewrite this voice message of yours as a LONGER one: 900–1100 characters (about one minute of speech), in the same language, character, mood and meaning — one flowing, natural, emotional monologue, no lists, no emojis, no [[tags]]. Keep it suggestive, not explicit. Return ONLY the new message text.\n\n${say}`
+        }], { system, relaxed: true }).catch((error) => { console.warn('Ovozni uzaytirib bo‘lmadi:', error.message); return ''; });
+        const next = speechText(longer, ROLE_VOICE_MAX_CHARS);
+        if (next.length > say.length) say = next;
+      }
       const voice = getVoice?.(role ? 'role' : 'normal');
       const mp3 = await toMp3(await gemini.speak(say, voice ? { voice } : {}));
       await uploadPhoto(ctx, mp3, { ...extra }, VOICE_FILE);
@@ -765,11 +779,11 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
         await dropDraft(ctx, draft);
         await sendDrawing(ctx, drawPrompt, text, extra, admin, drawSize);
       } else if (voiceIn) {
-        if (!(await sendVoiceReply(ctx, text, extra, admin && Boolean(s?.role)))) await sendAnswer(ctx, text, extra);
+        if (!(await sendVoiceReply(ctx, text, extra, admin && Boolean(s?.role), options.system))) await sendAnswer(ctx, text, extra);
       } else if (wantsVoice && canSpeak) {
         // ovoz so'raldi — yozilayotgan matn olib tashlanadi, faqat ovoz ketadi
         await dropDraft(ctx, draft);
-        if (!(await sendVoiceReply(ctx, text, extra, admin && Boolean(s?.role)))) await sendAnswer(ctx, text, extra);
+        if (!(await sendVoiceReply(ctx, text, extra, admin && Boolean(s?.role), options.system))) await sendAnswer(ctx, text, extra);
       } else {
         await finishAnswer(ctx, draft, text, extra);
       }

@@ -10,7 +10,7 @@ const FIELD_KEY = { title: 'title', video: 'videoUrl', poster: 'poster', year: '
 const OPTIONAL = new Set(['poster', 'year', 'rating', 'genres', 'quality', 'description']);
 
 function registerAdminPanel(bot, deps) {
-  const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities } = deps;
+  const { isAdmin, getAdmin, storage, findByCode, getGenres, search, sendMovie, webApp, reloadMovies, qualities, aiKeys } = deps;
   // userId -> { mode: 'add'|'edit'|'delete'|'editpick', step, data, code }
   const sessions = new Map();
 
@@ -25,6 +25,7 @@ function registerAdminPanel(bot, deps) {
       [Markup.button.callback('🗑 Kino o‘chirish', 'adm:del'), Markup.button.callback('📊 Statistika', 'adm:stats')],
       [Markup.button.callback('🔄 Qayta yuklash', 'adm:reload')]
     ];
+    if (aiKeys) rows[2].push(Markup.button.callback('🔑 Gemini kalitlari', 'adm:keys'));
     if (webApp.enabled) rows.push([Markup.button.webApp('🖥 Mini App admin panel', `${webApp.url}/?admin=1`)]);
     return Markup.inlineKeyboard(rows);
   }
@@ -36,6 +37,46 @@ function registerAdminPanel(bot, deps) {
       `🛠 <b>Admin panel</b>\n🎬 Bazada: <b>${(s ? s.movies : 0).toLocaleString('uz')}</b> ta kino\n\nNima qilamiz?`,
       { parse_mode: 'HTML', ...menuKeyboard() }
     );
+  }
+
+  // ---------- Gemini API kalitlari (soni cheklanmagan; biri limitga yetsa — keyingisi) ----------
+  const KEY_STATE = { ok: '✅ ishlayapti', bad: '❌ ishlamayapti (yaroqsiz yoki bloklangan)' };
+  async function showKeys(ctx, note = '') {
+    const list = aiKeys.list();
+    const lines = list.map((k, i) => {
+      const state = k.state === 'limited'
+        ? `⏳ limitda: ${k.busy.map((b) => `${esc(b.model)} (${b.hours} soatda tiklanadi)`).join(', ')}`
+        : KEY_STATE[k.state];
+      return `${i + 1}. <code>${esc(k.label)}</code> — ${state}${k.source === 'env' ? ' <i>(.env)</i>' : ''}`;
+    });
+    const text = `${note ? `${note}\n\n` : ''}🔑 <b>Gemini API kalitlari</b>: ${list.length} ta\n\n` +
+      (lines.length ? lines.join('\n') : 'Hali kalit yo‘q — AI o‘chiq.') +
+      '\n\nBitta kalitning kunlik limiti tugasa, bot avtomatik keyingisiga o‘tadi.\n' +
+      '💡 Har bir kalitni <b>alohida Google Cloud loyihasidan</b> oling: bitta loyihadagi kalitlar limitni bo‘lishadi.';
+    const panel = list.filter((k) => k.source === 'panel');
+    const rows = [];
+    for (let i = 0; i < panel.length; i += 2) {
+      rows.push(panel.slice(i, i + 2).map((k) => Markup.button.callback(`🗑 ${k.label}`, `adm:keydel:${k.id}`)));
+    }
+    rows.push([Markup.button.callback('➕ Kalit qo‘shish', 'adm:keyadd'), Markup.button.callback('🔄 Yangilash', 'adm:keys')]);
+    rows.push([Markup.button.callback('⬅️ Admin menyu', 'adm:menu')]);
+    return ctx.reply(text, { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...Markup.inlineKeyboard(rows) });
+  }
+
+  async function handleKeyInput(ctx) {
+    const text = ctx.message.text || '';
+    // kalit chatda ochiq qolmasin — admin xabarini o'chiramiz
+    await ctx.deleteMessage().catch(() => {});
+    const waiting = await ctx.reply('⏳ Kalit tekshirilmoqda...').catch(() => null);
+    const results = await aiKeys.add(text).catch((error) => [{ label: '', ok: false, message: error.message }]);
+    if (waiting) ctx.telegram.deleteMessage(ctx.chat.id, waiting.message_id).catch(() => {});
+    if (!results.length) {
+      return ctx.reply('❗ Kalit topilmadi. Google AI Studio’dan olingan kalitni yuboring (bir nechtasini har birini yangi qatorga).', Markup.inlineKeyboard([[cancelBtn]]));
+    }
+    sessions.delete(ctx.from.id);
+    const note = results.map((r) => r.ok ? `✅ <code>${esc(r.label)}</code> qo‘shildi` : `❌ <code>${esc(r.label)}</code>: ${esc(r.message)}`).join('\n') +
+      '\n🔒 Xabaringiz xavfsizlik uchun chatdan o‘chirildi.';
+    return showKeys(ctx, note);
   }
 
   // ---------- kino qo'shish / tahrirlash bosqichlari ----------
@@ -334,6 +375,30 @@ function registerAdminPanel(bot, deps) {
     switch (action) {
       case 'menu':
         return showMenu(ctx);
+      case 'keys':
+        sessions.delete(userId);
+        return aiKeys ? showKeys(ctx) : null;
+      case 'keyadd':
+        if (!aiKeys) return null;
+        sessions.set(userId, { mode: 'keyadd' });
+        return ctx.reply(
+          '🔑 Gemini API kalitini yuboring (bir nechtasini — har birini yangi qatorga).\n\n' +
+          'Kalit olish: https://aistudio.google.com/apikey → «Create API key» → <b>yangi loyiha</b> tanlang.\n' +
+          '🔒 Kalit tekshiriladi va xabaringiz chatdan o‘chiriladi.',
+          { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...Markup.inlineKeyboard([[cancelBtn]]) }
+        );
+      case 'keydel': {
+        const k = aiKeys && aiKeys.list().find((x) => x.id === arg && x.source === 'panel');
+        if (!k) return ctx.reply('Kalit topilmadi (allaqachon o‘chirilgan bo‘lishi mumkin).');
+        return ctx.reply(`🗑 <code>${esc(k.label)}</code> kalitini o‘chiramizmi?`, {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.callback('🗑 Ha, o‘chirish', `adm:keydelyes:${arg}`), Markup.button.callback('⬅️ Yo‘q', 'adm:keys')]])
+        });
+      }
+      case 'keydelyes': {
+        const removed = aiKeys ? await aiKeys.remove(arg) : false;
+        return showKeys(ctx, removed ? '✅ Kalit o‘chirildi.' : '❗ Kalit topilmadi.');
+      }
       case 'add': {
         const s = { mode: 'add', step: 'title', data: { genres: [], rating: null, year: null, quality: '', description: '', poster: '' } };
         sessions.set(userId, s);
@@ -452,6 +517,7 @@ function registerAdminPanel(bot, deps) {
     if (text.startsWith('/')) return next2(); // buyruqlar (masalan /cancel) o'z joyida
     if (session.mode === 'add' || session.mode === 'edit') return handleStepInput(ctx, session);
     if (session.mode === 'delete' || session.mode === 'editpick') return handleFindInput(ctx, session);
+    if (session.mode === 'keyadd' && ctx.message.text) return handleKeyInput(ctx);
     return next2();
   });
 }

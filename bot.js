@@ -78,7 +78,7 @@ function mainKeyboard(userId) {
     ...rows,
     ['🔎 Kino qidirish', '🎲 Tasodifiy kino'],
     ['🆕 Yangi kinolar', '🎭 Janrlar'],
-    ...(gemini ? [[AI_BUTTON]] : []), // AI yordamchi — faqat botda
+    ...(gemini.enabled ? [[AI_BUTTON]] : []), // AI yordamchi — faqat botda
     bottom
   ]).resize();
 }
@@ -92,11 +92,56 @@ function findByCode(code) {
 
 // Qidiruv: lokal (xatolarga chidamli) + Gemini AI (agar GEMINI_API_KEY bo'lsa)
 const search = createSearch(movies);
-const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
-const gemini = GEMINI_API_KEY
-  ? createGemini({ apiKey: GEMINI_API_KEY, model: String(process.env.GEMINI_MODEL || '').trim() || undefined })
-  : null;
-if (!gemini) console.warn('GEMINI_API_KEY yo‘q — qidiruv AI’siz (faqat lokal) ishlaydi.');
+// 10 tagacha kalit: GEMINI_API_KEY (vergul bilan bir nechta ham bo'ladi) va GEMINI_API_KEY_2 ... GEMINI_API_KEY_10.
+// Biri limitga yetsa — keyingisi. Kalitlar har xil Google Cloud loyihalaridan bo'lishi kerak (limit loyihaga beriladi).
+const GEMINI_KEYS = [...new Set([
+  ...String(process.env.GEMINI_API_KEY || '').split(/[\s,;]+/),
+  ...Array.from({ length: 10 }, (_, i) => process.env[`GEMINI_API_KEY_${i + 1}`] || '')
+].map((k) => k.trim()).filter(Boolean))].slice(0, 10);
+// Kalit bo'lmasa ham yaratiladi: admin paneldan («🔑 Gemini kalitlari») qo'shilgan zahoti AI yonadi
+const gemini = createGemini({ apiKeys: GEMINI_KEYS, model: String(process.env.GEMINI_MODEL || '').trim() || undefined });
+
+// Admin panelda qo'shilgan kalitlar bazada (settings.geminiKeys) saqlanadi — soni cheklanmagan
+const KEYS_SETTING = 'geminiKeys';
+let panelKeys = [];
+const keyId = (key) => require('crypto').createHash('sha256').update(key).digest('hex').slice(0, 12);
+function applyKeys() {
+  gemini.setKeys([...GEMINI_KEYS, ...panelKeys]);
+  if (gemini.enabled && aliasWorker) aliasWorker.start(); // birinchi kalit qo'shilsa — fon ishi ham boshlanadi
+}
+async function loadPanelKeys() {
+  const stored = await storage.getSetting(KEYS_SETTING).catch((e) => { console.warn('Gemini kalitlari o‘qilmadi:', e.message); return []; });
+  panelKeys = Array.isArray(stored) ? stored.filter((k) => typeof k === 'string' && k.trim()) : [];
+  applyKeys();
+  if (gemini.keyCount > 1) console.log(`Gemini: ${gemini.keyCount} ta API kalit ulandi.`);
+  if (!gemini.enabled) console.warn('Gemini kaliti yo‘q — qidiruv AI’siz ishlaydi. Admin panel → «🔑 Gemini kalitlari» orqali qo‘shing.');
+}
+const aiKeys = {
+  list() {
+    const fromEnv = new Set(GEMINI_KEYS);
+    return gemini.keyStatus().map((k) => ({ id: keyId(k.key), label: k.label, state: k.state, busy: k.busy || [], source: fromEnv.has(k.key) ? 'env' : 'panel' }));
+  },
+  async add(raw) {
+    const found = [...new Set(String(raw || '').split(/[\s,;]+/).map((k) => k.trim()).filter((k) => k.length >= 20 && k.length <= 200))];
+    const results = [];
+    for (const key of found) {
+      if (GEMINI_KEYS.includes(key) || panelKeys.includes(key)) { results.push({ label: `…${key.slice(-4)}`, ok: false, message: 'bu kalit allaqachon bor' }); continue; }
+      const check = await gemini.checkKey(key);
+      if (check.ok) panelKeys.push(key);
+      results.push({ label: `…${key.slice(-4)}`, ok: check.ok, message: check.ok ? '' : check.message });
+    }
+    if (results.some((r) => r.ok)) { await storage.setSetting(KEYS_SETTING, panelKeys); applyKeys(); }
+    return results;
+  },
+  async remove(id) {
+    const key = panelKeys.find((k) => keyId(k) === id);
+    if (!key) return false;
+    panelKeys = panelKeys.filter((k) => k !== key);
+    await storage.setSetting(KEYS_SETTING, panelKeys);
+    applyKeys();
+    return true;
+  }
+};
 const aiSearch = createAiSearch({ search, gemini, getGenres, findByCode });
 
 function getGenres() {
@@ -245,7 +290,8 @@ registerAdminPanel(bot, {
   webApp: { enabled: webAppEnabled, url: WEBAPP_URL },
   reloadMovies: () => reloadMovies(),
   get aliasWorker() { return aliasWorker; },
-  qualities: QUALITIES
+  qualities: QUALITIES,
+  aiKeys // «🔑 Gemini kalitlari» bo'limi
 });
 
 // AI yordamchi adminlarga botning ichki ma'lumotlarini ham aytadi (faqat shaxsiy chatda).
@@ -276,7 +322,7 @@ async function adminInfo() {
   const alias = aliasWorker ? aliasWorker.stats() : null;
   const text = [
     `Live stats: movies ${movies.length}${s ? `, users ${s.users}, favorites ${s.favorites}` : ''}.`,
-    `Storage: ${storage.kind === 'mongodb' ? 'MongoDB' : 'JSON file'}. Bot mode: ${BOT_MODE}. Mini App: ${webAppEnabled ? WEBAPP_URL : 'off'}. AI model: ${gemini ? gemini.model : 'off'}. Admins: ${adminIds.size}.`,
+    `Storage: ${storage.kind === 'mongodb' ? 'MongoDB' : 'JSON file'}. Bot mode: ${BOT_MODE}. Mini App: ${webAppEnabled ? WEBAPP_URL : 'off'}. AI model: ${gemini.enabled ? gemini.model : 'off'}. Gemini API keys: ${gemini.status()}. Admins: ${adminIds.size}.`,
     `Video sources (host: movies): ${top(hosts, 10)}${noVideo ? `; without a video link: ${noVideo}` : ''}.`,
     `Top genres: ${top(genres, 10)}.`,
     `Movies whose year is ${thisYear}+ (often the upload year, may be wrong): ${suspiciousYear}.`,
@@ -474,6 +520,7 @@ const movieStore = {
 
 async function main() {
   await storage.init();
+  await loadPanelKeys();
   await reloadMovies();
   search.rebuild();
 
@@ -499,7 +546,7 @@ async function main() {
   reindexServer = server.reindex;
 
   // Ruscha/inglizcha nomlar bilan ham topilishi uchun: AI bir marta muqobil nomlarni yaratadi (fonda)
-  if (gemini && process.env.ALIASES !== 'off') {
+  if (process.env.ALIASES !== 'off') {
     let timer = null;
     aliasWorker = createAliasWorker({
       gemini,
@@ -508,7 +555,7 @@ async function main() {
       // indeksni tez-tez qayta qurmaslik uchun — 3 soniyada bir marta
       onUpdated: () => { clearTimeout(timer); timer = setTimeout(() => server.reindex(), 3000); }
     });
-    aliasWorker.start();
+    if (gemini.enabled) aliasWorker.start(); // kalit keyin qo'shilsa — applyKeys() boshlaydi
   }
 
   // Menu tugmasi va profil — Telegram bilan aloqa tiklangandan keyin (fonda)

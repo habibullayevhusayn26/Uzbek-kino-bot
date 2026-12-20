@@ -14,6 +14,8 @@ const UPLOADS_DIR = path.join(__dirname, 'uploads');
 
 const MOVIES_JSON = path.join(__dirname, 'movies.json');
 const FAVORITES_JSON = path.join(__dirname, 'favorites.json');
+// Bot sozlamalari (masalan, admin panelda qo'shilgan Gemini kalitlari) — .gitignore'da, maxfiy
+const SETTINGS_JSON = path.join(__dirname, 'settings.json');
 
 function normalizeMovie(movie) {
   const { _id, _localIndex, ...rest } = movie;
@@ -38,6 +40,7 @@ function createMongoStorage({ uri, dbName }) {
   let favoritesCol;
   let usersCol;
   let postersCol;
+  let settingsCol;
 
   async function init() {
     await client.connect();
@@ -46,6 +49,7 @@ function createMongoStorage({ uri, dbName }) {
     favoritesCol = db.collection('favorites');
     usersCol = db.collection('users');
     postersCol = db.collection('posters');
+    settingsCol = db.collection('settings');
 
     await Promise.all([
       moviesCol.createIndex({ code: 1 }, { unique: true }),
@@ -105,6 +109,13 @@ function createMongoStorage({ uri, dbName }) {
 
   return {
     kind: 'mongodb',
+    async getSetting(key) {
+      const doc = await settingsCol.findOne({ _id: String(key) });
+      return doc ? doc.value : undefined;
+    },
+    async setSetting(key, value) {
+      await settingsCol.updateOne({ _id: String(key) }, { $set: { value, updatedAt: new Date() } }, { upsert: true });
+    },
     init,
     async loadMovies() {
       return (await moviesCol.find({}, { projection: { _id: 0 } }).toArray()).map(normalizeMovie);
@@ -182,6 +193,7 @@ function createMongoStorage({ uri, dbName }) {
 function createJsonStorage() {
   let movies = [];
   let favorites = {};
+  let settings = {};
   const users = new Map();
   let queue = Promise.resolve();
 
@@ -201,6 +213,14 @@ function createJsonStorage() {
     async init() {
       movies = readJson(MOVIES_JSON, []).map(normalizeMovie);
       favorites = readJson(FAVORITES_JSON, {});
+      settings = readJson(SETTINGS_JSON, {});
+    },
+    async getSetting(key) {
+      return settings[String(key)];
+    },
+    async setSetting(key, value) {
+      settings[String(key)] = value;
+      await writeAtomic(SETTINGS_JSON, settings);
     },
     async loadMovies() {
       return movies.map((m) => ({ ...m }));

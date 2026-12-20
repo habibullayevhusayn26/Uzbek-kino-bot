@@ -39,7 +39,7 @@ function createAliasWorker({ gemini, storage, movies, onUpdated }) {
   }
 
   async function run() {
-    if (running || !gemini) return;
+    if (running || !gemini?.enabled) return;
     running = true;
     try {
       let list = pending();

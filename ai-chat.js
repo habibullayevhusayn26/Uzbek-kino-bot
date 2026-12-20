@@ -397,7 +397,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
 
   // loadMedia — ixtiyoriy: rasm/video bo'lsa, uni yuklab beruvchi funksiya; kind: 'image' | 'video'
   async function answer(ctx, question, s, loadMedia, kind = 'image') {
-    if (!gemini) return ctx.reply('🤖 AI yordamchi hozircha o‘chiq.');
+    if (!gemini?.enabled) return ctx.reply('🤖 AI yordamchi hozircha o‘chiq.');
     if (question.length > MAX_INPUT) return ctx.reply(`Savolingiz juda uzun bo‘lib qoldi 😅 Iltimos, ${MAX_INPUT} belgidan qisqaroq qilib yozing.`);
     if (!allowed(ctx.from.id)) return ctx.reply('😊 Bugun ko‘p gaplashdik! Bir oz dam olib, 10 daqiqadan keyin yana yozing.');
     if (s?.busy) return ctx.reply('⏳ Oldingi savolingizga javob yozyapman, bir oz kuting 🙂');
@@ -458,7 +458,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
   }
 
   async function open(ctx) {
-    if (!gemini) return ctx.reply('🤖 AI yordamchi hozircha o‘chiq.');
+    if (!gemini?.enabled) return ctx.reply('🤖 AI yordamchi hozircha o‘chiq.');
     sessions.set(ctx.chat.id, { history: [], at: Date.now(), busy: false });
     if (sessions.size > 20000) sessions.clear();
     await ctx.reply(
@@ -512,7 +512,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     } else {
       return next();
     }
-    if (!gemini) return next();
+    if (!gemini?.enabled) return next();
     if (size > MAX_IMAGE) return ctx.reply('😅 Rasm juda katta ekan. Iltimos, 10 MB dan kichikroq rasm yuboring.');
     const question = String(msg.caption || '').trim() || DEFAULT_IMAGE_QUESTION;
     return answer(ctx, question, session(ctx.chat.id), () => downloadMedia(ctx, fileId, mimeType, MAX_IMAGE), 'image');
@@ -520,7 +520,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
 
   // ---- Ovozli xabarlar va audio fayllar ----
   bot.on(['voice', 'audio', 'document'], async (ctx, next) => {
-    if (ctx.chat?.type !== 'private' || !gemini) return next();
+    if (ctx.chat?.type !== 'private' || !gemini?.enabled) return next();
     const msg = ctx.message;
     const media = msg.voice || msg.audio || (/^audio\//i.test(msg.document?.mime_type || '') ? msg.document : null);
     if (!media) return next();
@@ -573,7 +573,7 @@ Return JSON: {"find_movie": true|false}`, { timeoutMs: 6000, maxOutputTokens: 30
   }
 
   bot.on(['video', 'video_note', 'animation', 'document'], async (ctx, next) => {
-    if (ctx.chat?.type !== 'private' || !gemini) return next();
+    if (ctx.chat?.type !== 'private' || !gemini?.enabled) return next();
     const msg = ctx.message;
     const media = msg.video || msg.video_note || msg.animation
       || (/^video\//i.test(msg.document?.mime_type || '') ? msg.document : null);

@@ -105,7 +105,7 @@ function createAiSearch({ search, gemini, getGenres, findByCode }) {
     const localResult = (extra = {}) => ({ movies: local.slice(0, limit).map((r) => r.movie), note: '', ai: false, ...extra });
 
     if (local[0] && local[0].score >= 100000) return localResult(); // aniq kod
-    if (!gemini) return localResult({ aiError: 'AI sozlanmagan' });
+    if (!gemini?.enabled) return localResult({ aiError: 'AI sozlanmagan' });
 
     const key = normalize(text);
     const cached = cache.get(key);
@@ -154,13 +154,13 @@ function createAiSearch({ search, gemini, getGenres, findByCode }) {
   async function smartSearch(query, options = {}) {
     const local = search.search(query, { limit: 40 });
     const words = normalize(query).split(' ').filter(Boolean).length;
-    if (!gemini || (local[0] && local[0].score >= STRONG && words <= 4)) {
+    if (!gemini?.enabled || (local[0] && local[0].score >= STRONG && words <= 4)) {
       return { movies: local.slice(0, options.limit || 20).map((r) => r.movie), note: '', ai: false };
     }
     return aiSearch(query, options);
   }
 
-  return { aiSearch, smartSearch, clearCache, enabled: Boolean(gemini), STRONG };
+  return { aiSearch, smartSearch, clearCache, get enabled() { return Boolean(gemini?.enabled); }, STRONG };
 }
 
 module.exports = { createAiSearch };

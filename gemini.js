@@ -2,7 +2,7 @@
 // AI hech qachon bazada yo'q kinoni qaytara olmaydi — barcha kodlar nomzodlar ro'yxati bilan tekshiriladi.
 
 const API_BASE = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
-const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.1-flash-lite', 'gemini-flash-latest'];
+const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash', 'gemini-flash-latest'];
 const SEARCH_TIMEOUT_MS = 8000; // qidiruv tez bo'lishi kerak; oshsa — lokal natija
 const BATCH_TIMEOUT_MS = 90000;
 const CHAT_TIMEOUT_MS = 45000; // AI yordamchi uzunroq javob yozishi mumkin
@@ -21,29 +21,138 @@ function extractJson(text) {
   }
 }
 
-function createGemini({ apiKey, model }) {
+// Qidiruv (oddiy JSON vazifa, kuniga ko'p so'rov) — tez va alohida limitli modeldan boshlanadi,
+// shunda asosiy modelning kunlik limiti AI suhbat uchun qoladi
+const SEARCH_MODEL = process.env.GEMINI_SEARCH_MODEL || 'gemini-3.1-flash-lite';
+
+// 429 xabaridan qancha kutish kerakligini aniqlash ("Please retry in 16h54m30.6s" yoki retryDelay "42s")
+function retryAfterMs(error) {
+  const text = String(error?.message || '');
+  const m = text.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?/i);
+  let ms = m ? ((Number(m[1]) || 0) * 3600 + (Number(m[2]) || 0) * 60 + (Number(m[3]) || 0)) * 1000 : 0;
+  if (!ms && error?.retryDelay) ms = (parseFloat(error.retryDelay) || 0) * 1000;
+  if (!ms) ms = /per day|PerDay/i.test(text) ? 3600000 : 60000; // noma'lum: kunlik → 1 soat, daqiqalik → 1 daqiqa
+  return Math.min(ms + 1000, 24 * 3600000);
+}
+
+function createGemini({ apiKey, apiKeys = [], model }) {
+  // Kalitlar soni cheklanmagan; admin paneldan ish vaqtida qo'shiladi/o'chiriladi (setKeys).
+  // Kalitlar har xil Google Cloud loyihalaridan bo'lishi kerak (limit loyihaga beriladi).
+  // Biri limitga yetsa — keyingisi; hammasida tugasa — keyingi (zaxira) model.
+  const clean = (list) => [...new Set(list.map((k) => String(k || '').trim()).filter(Boolean))];
+  let keys = clean([...apiKeys, apiKey]);
+  const label = (key) => `…${key.slice(-4)}`; // logda/adminga kalitning faqat oxirgi 4 belgisi
   const models = [...new Set([model, ...FALLBACK_MODELS].filter(Boolean))];
-  let workingModel = null; // birinchi ishlagan model eslab qolinadi
+  let lastModel = null; // oxirgi ishlagan model (admin ma'lumoti uchun)
+  // Chetga qo'yilganlar: "kalit|model" (limit), "kalit|*" (kalit yaroqsiz), "*|model" (model yo'q / band)
+  const cooldown = new Map();
+  const cooled = (id) => cooldown.get(id) > Date.now();
+  const limited = (key, m) => cooled(`${key}|${m}`) || cooled(`${key}|*`) || cooled(`*|${m}`);
+  const cool = (id, ms) => cooldown.set(id, Date.now() + ms);
+  function markLimited(key, modelName, error) {
+    const ms = retryAfterMs(error);
+    cool(`${key}|${modelName}`, ms);
+    const next = keys.length > 1 ? 'keyingi kalit/model' : 'boshqa model';
+    console.warn(`Gemini kalit ${label(key)}: ${modelName} limiti tugadi — ${Math.round(ms / 60000)} daqiqa ${next} ishlatiladi.`);
+  }
+  function badKey(key, error) {
+    cool(`${key}|*`, 6 * 3600000);
+    console.warn(`Gemini kalit ${label(key)} ishlamayapti (${error.status}: ${String(error.message).slice(0, 120)}) — 6 soat ishlatilmaydi.`);
+  }
+  const allLimited = () => Object.assign(new Error('Barcha Gemini kalit/modellarining limiti tugagan'), { status: 429 });
+  // Tartib: avval eng yaxshi model BARCHA kalitlarda, keyin keyingi model (sifat iloji boricha saqlanadi)
+  function slots(prefer) {
+    const order = prefer ? [prefer, ...models.filter((m) => m !== prefer)] : models;
+    const list = [];
+    for (const m of order) for (const key of keys) if (!limited(key, m)) list.push({ model: m, key });
+    return list;
+  }
+  // har bir model uchun ishlagan sozlama alohida eslab qolinadi (masalan, ba'zi modellar 'minimal' fikrlashni qabul qilmaydi)
+  const modelConfig = new Map();
+
+  async function run(kind, configs, exec, prefer) {
+    if (!keys.length) throw Object.assign(new Error('Gemini API kaliti qo‘shilmagan'), { status: 503, noKeys: true });
+    const list = slots(prefer);
+    if (!list.length) throw allLimited(); // tarmoqqa chiqmasdan — darhol (qidiruv lokal natija beradi)
+    let lastError;
+    for (const { model: m, key } of list) {
+      if (limited(key, m) || !keys.includes(key)) continue; // shu aylanishda chetga qo'yilgan yoki o'chirilgan
+      const known = modelConfig.get(`${kind}:${m}`);
+      for (const config of known ? [known] : configs) {
+        try {
+          const result = await exec(m, key, config);
+          modelConfig.set(`${kind}:${m}`, config);
+          lastModel = m;
+          return result;
+        } catch (error) {
+          lastError = error;
+          const st = error.status;
+          if (st === 401 || st === 403 || (st === 400 && /API key|API_KEY/i.test(error.message))) { badKey(key, error); break; }
+          if (st === 429) { markLimited(key, m, error); break; } // shu kalit+model limiti — keyingisiga
+          if (st === 404) { cool(`*|${m}`, 3600000); break; } // model yo'q
+          // 503 "high demand" — model hamma uchun band: qisqa vaqt chetga. Boshqa 5xx ko'pincha shu so'rovga xos — faqat keyingi modelga
+          if (st === 503) { cool(`*|${m}`, 15000); break; }
+          if (st >= 500) break;
+          if (st === 400) { if (known) modelConfig.delete(`${kind}:${m}`); continue; } // sozlama qabul qilinmadi
+          throw error; // tarmoq, timeout yoki xavfsizlik bloki (451)
+        }
+      }
+    }
+    throw lastError || new Error('Gemini ishlamadi');
+  }
+
+  // Har bir kalit holati: admin panel va AI uchun (kalitning o'zi emas — faqat oxirgi 4 belgisi)
+  function keyStatus() {
+    const now = Date.now();
+    return keys.map((key) => {
+      if (cooled(`${key}|*`)) return { key, label: label(key), state: 'bad' };
+      const busy = models.filter((m) => cooled(`${key}|${m}`)).map((m) => ({ model: m, hours: Math.max(1, Math.round((cooldown.get(`${key}|${m}`) - now) / 3600000)) }));
+      return { key, label: label(key), state: busy.length ? 'limited' : 'ok', busy };
+    });
+  }
+  function status() {
+    if (!keys.length) return '0 ta kalit (AI o‘chiq)';
+    const parts = keyStatus().map((k, i) => `#${i + 1} ${k.label}: ${k.state === 'bad' ? 'ishlamayapti' : k.state === 'limited' ? 'limitda — ' + k.busy.map((b) => `${b.model} (${b.hours} soatda tiklanadi)`).join(', ') : 'ishlayapti'}`);
+    return `${keys.length} ta kalit. ${parts.join('; ')}`;
+  }
+  function setKeys(list) {
+    keys = clean(list);
+  }
+  // Kalitni tekshirish: modellar ro'yxatini so'raydi — kunlik generatsiya limitini sarflamaydi
+  async function checkKey(key) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(`${API_BASE}/models?pageSize=1`, { headers: { 'x-goog-api-key': String(key).trim() }, signal: controller.signal });
+      if (res.ok) return { ok: true };
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, status: res.status, message: String(data.error?.message || `HTTP ${res.status}`).slice(0, 200) };
+    } catch (error) {
+      return { ok: false, status: 0, message: error.name === 'AbortError' ? 'Google javob bermadi (10 s)' : error.message };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // Ba'zi model/API versiyalari ayrim maydonlarni qabul qilmasligi mumkin — bosqichma-bosqich soddalashtiramiz
   const configVariants = [
     { responseMimeType: 'application/json', temperature: 0.2, thinkingConfig: { thinkingLevel: 'minimal' } },
     { responseMimeType: 'application/json', temperature: 0.2 },
     { temperature: 0.2 }
   ];
-  let workingConfig = null;
 
-  async function callModel(modelName, prompt, config, timeoutMs) {
-    return extractJson(await callText(modelName, { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: config }, timeoutMs));
+  async function callModel(modelName, prompt, config, timeoutMs, key) {
+    return extractJson(await callText(modelName, { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: config }, timeoutMs, key));
   }
 
   // Xom so'rov: javob matnini qaytaradi (fikrlash qismlarisiz)
-  async function callText(modelName, body, timeoutMs) {
+  async function callText(modelName, body, timeoutMs, key) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const res = await fetch(`${API_BASE}/models/${encodeURIComponent(modelName)}:generateContent`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
         body: JSON.stringify(body),
         signal: controller.signal
       });
@@ -51,6 +160,7 @@ function createGemini({ apiKey, model }) {
       if (!res.ok) {
         const error = new Error(data.error?.message || `Gemini HTTP ${res.status}`);
         error.status = res.status;
+        error.retryDelay = (data.error?.details || []).find((d) => d.retryDelay)?.retryDelay;
         throw error;
       }
       const parts = data.candidates?.[0]?.content?.parts || [];
@@ -69,29 +179,9 @@ function createGemini({ apiKey, model }) {
     }
   }
 
-  async function ask(prompt, { timeoutMs = SEARCH_TIMEOUT_MS, maxOutputTokens } = {}) {
-    const modelList = workingModel ? [workingModel, ...models.filter((m) => m !== workingModel)] : models;
-    const configList = workingConfig ? [workingConfig] : configVariants;
-    let lastError;
-    for (const modelName of modelList) {
-      for (const config of configList) {
-        try {
-          const cfg = maxOutputTokens ? { ...config, maxOutputTokens } : config;
-          const result = await callModel(modelName, prompt, cfg, timeoutMs);
-          workingModel = modelName;
-          workingConfig = config;
-          return result;
-        } catch (error) {
-          lastError = error;
-          if (error.status === 404 || error.status >= 500) break; // model yo'q yoki band (5xx) — keyingi modelga
-          if (error.status === 400) continue; // sozlama qabul qilinmadi — soddaroq sozlama
-          if (error.status === 401 || error.status === 403) throw error; // kalit noto'g'ri
-          if (error.status === 429) throw error; // limit — boshqa model ham yordam bermaydi
-          throw error; // tarmoq/timeout
-        }
-      }
-    }
-    throw lastError || new Error('Gemini ishlamadi');
+  async function ask(prompt, { timeoutMs = SEARCH_TIMEOUT_MS, maxOutputTokens, prefer } = {}) {
+    return run('ask', configVariants, (m, key, config) =>
+      callModel(m, prompt, maxOutputTokens ? { ...config, maxOutputTokens } : config, timeoutMs, key), prefer);
   }
 
   // Qidiruv so'rovini tushunish — BITTA tez chaqiruv
@@ -104,7 +194,7 @@ Return JSON: {"titles":[...],"year":null,"keywords":[...],"genres":[...],"yearFr
 - year: original release year of the movie meant by titles[0] (e.g. Inception → 2010) — ONLY if the query clearly means one specific movie. null for a franchise/series ("harry potter", "forsaj"), if unknown, or if titles is empty.
 - keywords: up to 6 Uzbek Latin single words likely in the description.
 - genres: only from the list above.`;
-    const out = await ask(prompt, { maxOutputTokens: 400 });
+    const out = await ask(prompt, { maxOutputTokens: 400, prefer: SEARCH_MODEL });
     const arr = (v, n) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim().slice(0, 80)).slice(0, n) : []);
     const year = (v) => (Number.isInteger(v) && v >= 1900 && v <= 2100 ? v : null);
     const genreSet = new Set(genres);
@@ -161,8 +251,6 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
     { temperature: 0.7, maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'minimal' } },
     { temperature: 0.7, maxOutputTokens: 4096 }
   ];
-  let chatModel = null;
-  let chatConfig = null;
   async function chat(history, { system, timeoutMs = CHAT_TIMEOUT_MS } = {}) {
     // m.image = { mimeType, data (base64) } — Gemini rasmni ham ko'radi
     const contents = history.map((m) => ({
@@ -172,32 +260,22 @@ Return JSON: {"items":[{"id":"...","a":["..."]}]}`;
         { text: String(m.text) }
       ]
     }));
-    const modelList = chatModel ? [chatModel, ...models.filter((m) => m !== chatModel)] : models;
-    let lastError;
-    for (const modelName of modelList) {
-      for (const config of chatConfig ? [chatConfig] : chatConfigs) {
-        try {
-          const body = { contents, generationConfig: config };
-          if (system) body.systemInstruction = { parts: [{ text: system }] };
-          const text = await callText(modelName, body, timeoutMs);
-          chatModel = modelName;
-          chatConfig = config;
-          return text.trim();
-        } catch (error) {
-          lastError = error;
-          if (error.status === 404 || error.status >= 500) break; // model yo'q yoki band (5xx) — keyingisi
-          if (error.status === 400) continue; // sozlama qabul qilinmadi — soddarog'i
-          throw error; // kalit, limit (429), tarmoq yoki timeout
-        }
-      }
-    }
-    throw lastError || new Error('Gemini ishlamadi');
+    return run('chat', chatConfigs, async (m, key, config) => {
+      const body = { contents, generationConfig: config };
+      if (system) body.systemInstruction = { parts: [{ text: system }] };
+      return (await callText(m, body, timeoutMs, key)).trim();
+    });
   }
 
   // Qisqa JSON savol (masalan, foydalanuvchi maqsadini aniqlash)
   const askJson = (prompt, options) => ask(prompt, options);
 
-  return { analyze, generateAliases, chat, askJson, get model() { return workingModel || models[0]; } };
+  return {
+    analyze, generateAliases, chat, askJson, status, keyStatus, setKeys, checkKey,
+    get keyCount() { return keys.length; },
+    get enabled() { return keys.length > 0; },
+    get model() { return lastModel || models[0]; }
+  };
 }
 
 module.exports = { createGemini, extractJson };

@@ -61,7 +61,7 @@ ${memory || '(nothing saved yet)'}
 - PERSONAL RECOMMENDATIONS: when they ask what to watch, base suggestions on their favorites, recently opened movies and saved likes — suggest SIMILAR movies they haven't seen (not the ones listed above) and say in a few words why («… yoqgani uchun»).
 - To remember something new and lasting — their name, age, city, study/job, character, likes and dislikes, favorite genres/actors/movies, how they want you to talk, standing instructions («doim ruscha yoz», «meni boss deb chaqir») — add a hidden line [[ESLA|short fact in the user's language]], one line per fact. Only important lasting things; never passwords, card or phone numbers, addresses.
 - If a saved fact changes or they ask to forget it, add [[UNUT|the exact old fact]] (plus [[ESLA|…]] for the new one). «Hammasini unut» → [[UNUT|*]].${canSpeak ? `
-- VOICE: if they ask you to answer with a voice message («ovozli javob ber», «ovoz bilan ayt»), add the hidden line [[OVOZ]] — the bot will read your reply aloud. Replies to their voice messages are sent as voice automatically. Write such replies as natural speech.` : ''}`;
+- VOICE: if they ask you to answer with a voice message («ovozli javob ber», «ovoz bilan ayt»), add the hidden line [[OVOZ]] — the bot will read your reply aloud. Replies to their voice messages are sent as voice automatically. Such replies are sent ONLY as voice (no text), so write them as natural speech, short (under ~500 characters), no lists, links or code.` : ''}`;
 }
 const roleOff = (value) => !value || /^(off|stop|none|yo[‘'’]?q|o[‘'’]?chir|bekor)$/i.test(value.trim());
 
@@ -577,10 +577,10 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     .replace(/\p{Extended_Pictographic}\uFE0F?/gu, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 700);
+    .slice(0, 1500);
 
-  // withText: ovoz izohida javob matni (ovozli xabarga javob); aks holda faqat ovoz (matn allaqachon yuborilgan)
-  async function sendVoiceReply(ctx, text, extra, withText) {
+  // Faqat ovozli xabar (matnsiz); kino tugmalari bo'lsa — ovoz ostida. Ovoz chiqmasa — false (matn yuboriladi)
+  async function sendVoiceReply(ctx, text, extra) {
     if (!canSpeak) return false;
     const say = speechText(text);
     if (!say) return false;
@@ -588,10 +588,7 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
     const recording = setInterval(() => ctx.sendChatAction('record_voice').catch(() => {}), 4500);
     try {
       const mp3 = await toMp3(await gemini.speak(say));
-      const html = mdToHtml(text);
-      const caption = withText && html.length <= CAPTION_LIMIT;
-      await uploadPhoto(ctx, mp3, caption ? { caption: html, parse_mode: 'HTML', ...extra } : withText ? {} : { ...extra }, VOICE_FILE);
-      if (withText && !caption) await sendAnswer(ctx, text, extra);
+      await uploadPhoto(ctx, mp3, { ...extra }, VOICE_FILE);
       return true;
     } catch (error) {
       console.warn('Ovozli javob xatosi:', error.status || '', error.message);
@@ -733,10 +730,13 @@ function registerAiChat(bot, { gemini, mainKeyboard, menuButtons = [], owner, se
         await dropDraft(ctx, draft);
         await sendDrawing(ctx, drawPrompt, text, extra, admin, drawSize);
       } else if (voiceIn) {
-        if (!(await sendVoiceReply(ctx, text, extra, true))) await sendAnswer(ctx, text, extra);
+        if (!(await sendVoiceReply(ctx, text, extra))) await sendAnswer(ctx, text, extra);
+      } else if (wantsVoice && canSpeak) {
+        // ovoz so'raldi — yozilayotgan matn olib tashlanadi, faqat ovoz ketadi
+        await dropDraft(ctx, draft);
+        if (!(await sendVoiceReply(ctx, text, extra))) await sendAnswer(ctx, text, extra);
       } else {
         await finishAnswer(ctx, draft, text, extra);
-        if (wantsVoice) await sendVoiceReply(ctx, text, {}, false);
       }
     } catch (error) {
       console.warn('AI yordamchi xatosi:', error.message);
